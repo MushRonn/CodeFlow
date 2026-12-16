@@ -172,6 +172,7 @@ class VSCodeController:
         self._typing_settings: dict[str, object] = {}
         self._destination_root: Path | None = None
         self._editor_bridge: VSCodeEditorBridge | None = None
+        self._typing_line_ending = "\n"
 
     @property
     def typing_workspace(self) -> Path | None:
@@ -233,6 +234,7 @@ class VSCodeController:
                 f"VS Code cannot reproduce {line_ending} line endings exactly. "
                 "Convert this source file to LF or CRLF, then rescan."
             )
+        self._typing_line_ending = eol
         self._typing_settings["files.eol"] = eol
         self._write_typing_workspace()
 
@@ -323,10 +325,13 @@ class VSCodeController:
             raise VSCodeError(
                 "The VS Code editor bridge is not active; keyboard input is unsafe."
             )
+        editor_text = expected_text
+        if self._typing_line_ending == "\r\n":
+            editor_text = expected_text.replace("\n", "\r\n")
         try:
             self._editor_bridge.verify_document(
                 destination,
-                expected_text,
+                editor_text,
                 cancelled=cancelled,
             )
         except EditorBridgeError as exc:

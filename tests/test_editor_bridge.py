@@ -7,6 +7,7 @@ import threading
 import pytest
 
 from core.editor_bridge import EditorBridgeError, VSCodeEditorBridge
+from core.vscode import VSCodeController
 
 
 def connect_fake_extension(bridge: VSCodeEditorBridge):
@@ -121,5 +122,40 @@ def test_bridge_stops_immediately_when_another_editor_is_active(tmp_path):
             bridge.verify_document(tmp_path / "target.py", "x", timeout=0.5)
     finally:
         bridge.close()
+        stream.close()
+        connection.close()
+
+
+def test_controller_verifies_crlf_editor_from_normalized_source(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "workspaces"
+    )
+    destination = tmp_path / "destination" / "allowlist.php"
+    controller = VSCodeController(keyboard=None)
+    controller.begin_typing_session(
+        destination.parent, "crlf-editor-session", follow_cursor=False
+    )
+    controller.configure_typing_file("CRLF")
+    bridge = controller._editor_bridge
+    assert bridge is not None
+    connection, stream = connect_fake_extension(bridge)
+    server = threading.Thread(
+        target=serve_state,
+        args=(
+            stream,
+            destination.resolve(),
+            "<?php\r\n",
+            len("<?php\r\n".encode("utf-16-le")) // 2,
+        ),
+        daemon=True,
+    )
+    server.start()
+
+    try:
+        controller.verify_editor_document(destination, "<?php\n")
+    finally:
+        controller.restore_typing_session()
         stream.close()
         connection.close()

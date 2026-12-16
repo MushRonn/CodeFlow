@@ -267,3 +267,61 @@ def test_document_verification_fails_closed_without_editor_bridge(tmp_path):
             tmp_path / "out.py",
             "expected",
         )
+
+
+def test_document_verification_uses_configured_crlf_for_live_editor_text(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "workspaces"
+    )
+    controller = VSCodeController(FakeKeyboard())
+    controller.begin_typing_session(tmp_path / "destination", "crlf-session", False)
+    controller.configure_typing_file("CRLF")
+    verified = []
+    controller._editor_bridge.verify_document = (
+        lambda destination, expected_text, cancelled=None: verified.append(
+            (destination, expected_text)
+        )
+    )
+
+    try:
+        controller.verify_editor_document(
+            tmp_path / "destination" / "allowlist.php",
+            "<?php\n",
+        )
+    finally:
+        controller.restore_typing_session()
+
+    assert verified == [
+        (tmp_path / "destination" / "allowlist.php", "<?php\r\n")
+    ]
+
+
+def test_document_verification_keeps_lf_for_live_editor_text(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "workspaces"
+    )
+    controller = VSCodeController(FakeKeyboard())
+    controller.begin_typing_session(tmp_path / "destination", "lf-session", False)
+    controller.configure_typing_file("LF")
+    verified = []
+    controller._editor_bridge.verify_document = (
+        lambda destination, expected_text, cancelled=None: verified.append(
+            (destination, expected_text)
+        )
+    )
+
+    try:
+        controller.verify_editor_document(
+            tmp_path / "destination" / "main.py",
+            "first\nsecond",
+        )
+    finally:
+        controller.restore_typing_session()
+
+    assert verified == [
+        (tmp_path / "destination" / "main.py", "first\nsecond")
+    ]
