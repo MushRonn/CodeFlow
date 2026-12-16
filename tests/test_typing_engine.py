@@ -15,6 +15,7 @@ from core.typing_engine import (
     TypingMode,
     WindowsKeyboard,
     _make_input_type,
+    _title_matches_destination,
 )
 
 
@@ -213,8 +214,8 @@ def test_checkpoints_include_exact_normalized_prefix_and_resume_position(tmp_pat
 
     result = engine.type_text("a\r\nb\tc", tmp_path / "main.py")
 
-    assert [item.typed for item in checkpoints] == [3]
-    assert [item.text for item in checkpoints] == ["a\nb"]
+    assert [item.typed for item in checkpoints] == [1, 3]
+    assert [item.text for item in checkpoints] == ["a", "a\nb"]
     assert result.typed == result.total == 5
 
     resumed_keyboard = FakeKeyboard()
@@ -258,13 +259,106 @@ def test_character_submission_logs_index_line_and_column(tmp_path, caplog):
     keyboard = FakeKeyboard()
     engine = TypingEngine(keyboard, mode=TypingMode.INSTANT)
 
-    with caplog.at_level("INFO", logger="core.typing_engine"):
+    with caplog.at_level("DEBUG", logger="core.typing_engine"):
         engine.type_text("a\nb", tmp_path / "main.py")
 
     assert "character 1/3 at line 1, column 1" in caplog.text
     assert "character 2/3 at line 1, column 2" in caplog.text
     assert "character 3/3 at line 2, column 1" in caplog.text
-    assert "document insertion awaits verification" in caplog.text
+    assert "document receipt awaits save verification" in caplog.text
+
+
+def test_title_match_requires_exact_absolute_destination_path(tmp_path):
+    destination = tmp_path / "workspace" / "lab.py"
+    title = f"{destination.resolve()} - CodeFlow - Visual Studio Code"
+
+    assert _title_matches_destination(title, destination)
+    assert not _title_matches_destination("lab.py - CodeFlow - Visual Studio Code", destination)
+    assert not _title_matches_destination(
+        str(tmp_path / "other" / "lab.py") + " - CodeFlow",
+        destination,
+    )
+
+
+def test_shortcut_is_submitted_as_one_ordered_press_release_batch():
+    class FakeUser32:
+        def __init__(self):
+            self.events = []
+
+        def SendInput(self, count, events, size):
+            self.events = [
+                (event.ki.wVk, event.ki.dwFlags) for event in events
+            ]
+            return count
+
+    keyboard = WindowsKeyboard.__new__(WindowsKeyboard)
+    keyboard._input_type = _make_input_type()
+    keyboard._user32 = FakeUser32()
+
+    keyboard.press_shortcut("A")
+
+    assert keyboard._user32.events == [
+        (keyboard._VK_CONTROL, 0),
+        (keyboard._VK_A, 0),
+        (keyboard._VK_A, keyboard._KEYEVENTF_KEYUP),
+        (keyboard._VK_CONTROL, keyboard._KEYEVENTF_KEYUP),
+    ]
+
+
+def test_unicode_character_press_and_release_are_one_batch():
+    class FakeUser32:
+        def __init__(self):
+            self.batch_counts = []
+            self.events = []
+
+        def SendInput(self, count, events, size):
+            self.batch_counts.append(count)
+            self.events = [
+                (event.ki.wScan, event.ki.dwFlags) for event in events
+            ]
+            return count
+
+    keyboard = WindowsKeyboard.__new__(WindowsKeyboard)
+    keyboard._input_type = _make_input_type()
+    keyboard._user32 = FakeUser32()
+
+    keyboard.type_character("#")
+
+    assert keyboard._user32.batch_counts == [2]
+    assert keyboard._user32.events == [
+        (ord("#"), keyboard._KEYEVENTF_UNICODE),
+        (ord("#"), keyboard._KEYEVENTF_UNICODE | keyboard._KEYEVENTF_KEYUP),
+    ]
+
+
+def test_partial_sendinput_failure_releases_keys_already_accepted():
+    class FakeUser32:
+        def __init__(self):
+            self.calls = []
+
+        def SendInput(self, count, events, size):
+            self.calls.append(
+                [(event.ki.wVk, event.ki.dwFlags) for event in events]
+            )
+            return 2 if len(self.calls) == 1 else count
+
+    keyboard = WindowsKeyboard.__new__(WindowsKeyboard)
+    keyboard._input_type = _make_input_type()
+    keyboard._user32 = FakeUser32()
+
+    with pytest.raises(TypingError, match="accepted 2 of 4"):
+        keyboard.press_shortcut("A")
+
+    assert keyboard._user32.calls[0] == [
+        (keyboard._VK_CONTROL, 0),
+        (keyboard._VK_A, 0),
+        (keyboard._VK_A, keyboard._KEYEVENTF_KEYUP),
+        (keyboard._VK_CONTROL, keyboard._KEYEVENTF_KEYUP),
+    ]
+    assert keyboard._user32.calls[1] == [
+        (keyboard._VK_A, keyboard._KEYEVENTF_KEYUP),
+        (keyboard._VK_CONTROL, keyboard._KEYEVENTF_KEYUP),
+    ]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Win32 INPUT structure")

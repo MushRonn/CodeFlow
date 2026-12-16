@@ -64,8 +64,10 @@ Win32 input injection, global hotkey delivery, or Windows restart behavior.
 | 44 | Simulate dropped keyboard input after a checkpoint | The next save verification reports the first mismatch, leaves the partial file in place, and does not advance the persisted checkpoint. |
 | 45 | Simulate elapsed typing time beyond 45 minutes | The typing engine continues without a whole-session timeout; checkpoints and final verification remain active. |
 | 46 | Keep the destination editor focused throughout typing | CodeFlow selects the editor group once before typing and does not inject editor-switch shortcuts between characters. |
-| 47 | Run the exact Travel Weather Planner sample through CodeFlow ten times in VS Code | Each saved destination is byte-for-byte identical to its UTF-8 source, including line endings, indentation, punctuation, and the final newline. |
-| 48 | Type 10-, 100-, and 1,000-character files plus nested code and punctuation/Unicode | Each destination is read from disk after save and compared with its original source; any mismatch fails the file and preserves the partial output. |
+| 47 | Run the exact Travel Weather Planner sample through CodeFlow ten times in VS Code | Each saved destination is byte-for-byte identical to its UTF-8 source, including line endings, indentation, punctuation, and the final newline; every run verifies its first character before continuing. |
+| 48 | Type 10-, 100-, and 1,000-character files plus nested code and punctuation/Unicode | Each destination is read from disk after the first character and after save, then compared with its original source; any mismatch fails the file and preserves the partial output. |
+| 49 | Simulate Windows accepting the first event without the destination document receiving it | CodeFlow records the API acceptance, detects the empty/mismatched saved destination immediately, sends no second character, and records the exact failure stage. |
+| 50 | Open a same-basename file from another folder or leave another file active | CodeFlow requires the exact destination path in VS Code's active-editor title and refuses to type into an ambiguous/mismatched document. |
 
 If a destination mismatch or focus error occurs, stop immediately, inspect the
 destination file, and use **Retry Failed** only after confirming the path.

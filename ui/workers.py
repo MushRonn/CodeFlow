@@ -77,6 +77,7 @@ class TypingWorker(QObject):
 
     progress = Signal(object)
     current_file = Signal(str)
+    diagnostic_status = Signal(str)
     destination_requested = Signal(str)
     finished = Signal(bool, str)
 
@@ -105,22 +106,35 @@ class TypingWorker(QObject):
             wpm=settings.estimate_wpm,
             mode=TypingMode(settings.typing_mode),
             progress=self.progress.emit,
+            diagnostic=self._typing_diagnostic,
         )
         self.vscode = VSCodeController(keyboard, settings.code_executable)
+
+    def _report_stage(self, stage: str, details: str = "") -> None:
+        message = f"{stage}: {details}" if details else stage
+        logger.info("DIAGNOSTIC %s", message)
+        self.diagnostic_status.emit(message)
+
+    def _typing_diagnostic(self, details: str) -> None:
+        self._report_stage("keyboard_input", details)
 
     def answer_destination(self, decision: str) -> None:
         if decision not in {"type", "skip", "stop"}:
             raise ValueError(f"Unknown destination decision: {decision}")
         self._decision = decision
         self._confirmation.set()
+        logger.info("Destination confirmation answered: %s", decision)
 
     def pause(self) -> None:
+        logger.info("Typing worker received pause request")
         self.engine.pause()
 
     def resume(self) -> None:
+        logger.info("Typing worker received resume request")
         self.engine.resume()
 
     def stop(self) -> None:
+        logger.warning("Typing worker received stop request")
         self._cancelled.set()
         self.engine.stop()
         self._decision = "stop"
@@ -129,12 +143,19 @@ class TypingWorker(QObject):
     def _confirm_destination(self, destination: Path) -> str:
         self._decision = None
         self._confirmation.clear()
+        self._report_stage("destination_confirmation", str(destination))
         self.destination_requested.emit(str(destination))
         deadline = time.monotonic() + 300
         while not self._confirmation.wait(0.1):
             if self._cancelled.is_set():
+                logger.warning(
+                    "Destination confirmation cancelled for %s", destination
+                )
                 return "stop"
             if time.monotonic() >= deadline:
+                logger.error(
+                    "Destination confirmation timed out for %s", destination
+                )
                 raise TimeoutError("Destination confirmation timed out.")
         return self._decision or "stop"
 
@@ -256,6 +277,7 @@ class TypingWorker(QObject):
         finished_success = False
         finished_message = ""
         try:
+            self._report_stage("worker_started", f"session {self.session_id}")
             records = {
                 record.relative_path: record
                 for record in self.session_store.list_files(self.session_id)
@@ -283,6 +305,10 @@ class TypingWorker(QObject):
                         f"Destination changed after queue creation: {destination}"
                     )
                 source_text = self._load_source_text(item, record.source_sha256)
+                self._report_stage(
+                    "source_loaded",
+                    f"{record.relative_path}: {len(source_text)} decoded characters",
+                )
                 line_ending = item.entry.line_ending
                 if line_ending == "unknown":
                     line_ending = detect_line_ending(source_text)
@@ -326,6 +352,9 @@ class TypingWorker(QObject):
                     raise DestinationError("\n".join(validation.errors))
                 decision = self._confirm_destination(destination)
                 if decision == "skip":
+                    self._report_stage(
+                        "file_skipped", record.relative_path
+                    )
                     self.session_store.update_file(
                         self.session_id,
                         record.relative_path,
@@ -336,6 +365,9 @@ class TypingWorker(QObject):
                     active_item = None
                     continue
                 if decision != "type":
+                    self._report_stage(
+                        "typing_stopped_before_open", record.relative_path
+                    )
                     self.session_store.update_file(
                         self.session_id, record.relative_path, FileStatus.INTERRUPTED,
                         typed_chars=active_checkpoint_chars,
@@ -367,6 +399,13 @@ class TypingWorker(QObject):
                     )
                 else:
                     self._prepare_destination_file(item, destination)
+                    self._report_stage(
+                        "destination_file_prepared",
+                        f"{record.relative_path}: {destination}",
+                    )
+                self._report_stage(
+                    "destination_open_requested", str(destination)
+                )
                 opened_target = self.vscode.open_destination(
                     destination,
                     self._cancelled.is_set,
@@ -377,8 +416,16 @@ class TypingWorker(QObject):
                     record.relative_path,
                     opened_target,
                 )
+                self._report_stage(
+                    "destination_opened",
+                    f"{record.relative_path}: {opened_target}",
+                )
                 self.vscode.wait_for_active(
                     destination, 300, self._cancelled.is_set
+                )
+                self._report_stage(
+                    "target_window_detected",
+                    f"VS Code title identifies {destination}",
                 )
                 validation = validate_directories(
                     self.source_root, self.destination_root
@@ -425,6 +472,11 @@ class TypingWorker(QObject):
                         checkpoint_text,
                         cancelled=self._cancelled.is_set,
                     )
+                    if checkpoint.typed == resume_from + 1:
+                        self._report_stage(
+                            "first_character_document_verified",
+                            f"{record.relative_path}: character index {resume_from}",
+                        )
                     self.session_store.update_file(
                         self.session_id,
                         record.relative_path,
@@ -447,10 +499,18 @@ class TypingWorker(QObject):
                     replace_existing=not bool(resume_from),
                     resume_from=resume_from,
                 )
+                self._report_stage(
+                    "typing_loop_completed",
+                    f"{record.relative_path}: submitted {result.typed}/"
+                    f"{result.total} characters",
+                )
                 self.vscode.save_and_verify(
                     destination,
                     expected_text,
                     cancelled=self._cancelled.is_set,
+                )
+                self._report_stage(
+                    "final_document_verified", record.relative_path
                 )
                 self.session_store.update_file(
                     self.session_id, record.relative_path, FileStatus.COMPLETED,
@@ -479,6 +539,11 @@ class TypingWorker(QObject):
                 active_path,
                 active_checkpoint_chars,
                 exc,
+            )
+            self._report_stage(
+                "typing_failed",
+                f"{active_path} after verified character "
+                f"{active_checkpoint_chars}: {exc}",
             )
             failure_message = str(exc)
             if active_item is not None and active_item.status not in {
@@ -523,6 +588,11 @@ class TypingWorker(QObject):
                     finished_message += (
                         f"\nCould not save session status: {persistence_error}"
                     )
+        logger.info(
+            "DIAGNOSTIC worker_finished: success=%s status=%s",
+            finished_success,
+            finished_message,
+        )
         self.finished.emit(finished_success, finished_message)
 
 

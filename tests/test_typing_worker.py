@@ -85,16 +85,25 @@ def test_worker_types_saves_verifies_and_persists_file(tmp_path, monkeypatch):
         lambda path: worker.answer_destination("type")
     )
     finished = []
+    diagnostic_stages = []
     worker.finished.connect(lambda success, message: finished.append((success, message)))
+    worker.diagnostic_status.connect(diagnostic_stages.append)
 
     worker.run()
 
     assert finished == [(True, "completed")]
     assert item.status is FileStatus.COMPLETED
     assert keyboard.characters == list("print('done')\n")
-    assert keyboard.shortcuts == ["A", "S"]
+    assert keyboard.shortcuts == ["A", "S", "S"]
     assert (destination_root / "main.py").read_text(encoding="utf-8") == "print('done')\n"
     assert store.list_files(session_id)[0].status is FileStatus.COMPLETED
+    assert diagnostic_stages.index("worker_started: session " + session_id) < (
+        diagnostic_stages.index(
+            "first_character_document_verified: main.py: character index 0"
+        )
+    )
+    assert any("target_window_detected:" in stage for stage in diagnostic_stages)
+    assert "final_document_verified: main.py" in diagnostic_stages
     assert json.loads(
         opened_workspaces[0].read_text(encoding="utf-8")
     )["settings"] == {}
@@ -235,6 +244,63 @@ def test_worker_detects_silently_dropped_keyboard_input_at_checkpoint(
     assert record.status is FileStatus.FAILED
     assert destination_root.joinpath("main.js").read_text(encoding="utf-8") == source_text[:140]
     assert "First difference at character 140" in record.error
+
+
+def test_worker_stops_after_first_event_is_not_in_saved_document(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
+    )
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    source_text = "0123456789" * 10
+    source_file = source_root / "main.py"
+    source_file.write_text(source_text, encoding="utf-8")
+    entry = scan_project(source_root).entries[0]
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    item = QueueItem(entry, destination_root / entry.relative_path)
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    session_id = store.create_session(source_root, destination_root, [item])
+
+    class LostFirstEventKeyboard(FakeKeyboard):
+        def type_character(self, character: str) -> None:
+            self.characters.append(character)
+
+    keyboard = LostFirstEventKeyboard()
+    worker = TypingWorker(
+        [item], Settings(typing_mode=TypingMode.INSTANT.value), session_id,
+        store, source_root, destination_root, keyboard,
+    )
+    worker.vscode.open_destination = lambda path, cancelled=None, workspace_file=None: (
+        setattr(keyboard, "destination", path) or path.resolve()
+    )
+    worker.vscode.wait_for_active = lambda path, timeout, cancelled=None: None
+    original_save_and_verify = worker.vscode.save_and_verify
+
+    def quick_save_and_verify(path, expected_text, timeout=10, cancelled=None):
+        return original_save_and_verify(
+            path, expected_text, timeout=0.01, cancelled=cancelled
+        )
+
+    worker.vscode.save_and_verify = quick_save_and_verify
+    worker.destination_requested.connect(
+        lambda path: worker.answer_destination("type")
+    )
+    diagnostics = []
+    worker.diagnostic_status.connect(diagnostics.append)
+    finished = []
+    worker.finished.connect(
+        lambda success, message: finished.append((success, message))
+    )
+
+    worker.run()
+
+    assert finished[0][0] is False
+    assert len(keyboard.characters) == 1
+    assert destination_root.joinpath("main.py").read_bytes() == b""
+    assert store.list_files(session_id)[0].typed_chars == 0
+    assert any("First keyboard event accepted by Windows" in item for item in diagnostics)
+    assert any("typing_failed:" in item for item in diagnostics)
 
 
 def test_worker_repeats_exact_python_diagnostic_ten_times(tmp_path, monkeypatch):

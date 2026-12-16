@@ -380,20 +380,25 @@ class MainWindow(QMainWindow):
 
     def _start_typing(self) -> None:
         if self._typing_thread is not None:
+            logger.info("Ignored Start Typing request: a typing thread is already active")
             return
         if self._session_id is None:
+            logger.warning("Start Typing rejected: no recoverable session is prepared")
             QMessageBox.warning(self, "Typing", "Prepare a destination to create a recoverable session.")
             return
         if not any(
             item.entry.kind is FileKind.TEXT and item.status is FileStatus.PENDING
             for item in self._queue
         ):
+            logger.info("Start Typing ignored: no pending text files")
             QMessageBox.information(self, "Typing", "There are no pending text files to type.")
             return
+        logger.info("Start Typing accepted for session %s", self._session_id)
         try:
             keyboard = WindowsKeyboard()
             self.session_store.set_session_status(self._session_id, "active")
         except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
+            logger.exception("Could not start typing session %s", self._session_id)
             QMessageBox.critical(self, "Keyboard input unavailable", str(exc))
             return
 
@@ -411,6 +416,7 @@ class MainWindow(QMainWindow):
         self._typing_thread.started.connect(self._typing_worker.run)
         self._typing_worker.progress.connect(self.queue_tab.set_progress)
         self._typing_worker.current_file.connect(self._on_typing_current_file)
+        self._typing_worker.diagnostic_status.connect(self._on_typing_diagnostic)
         self._typing_worker.destination_requested.connect(self._confirm_destination)
         self._typing_worker.finished.connect(self._on_typing_finished)
         self._typing_worker.finished.connect(self._typing_thread.quit)
@@ -419,6 +425,11 @@ class MainWindow(QMainWindow):
         if self._hotkeys_enabled:
             self.hotkeys.set_typing_active(True)
         self._set_status("Typing into VS Code")
+        logger.info(
+            "Starting typing QThread for session %s with %d queued files",
+            self._session_id,
+            len(self._queue),
+        )
         self._typing_thread.start()
 
     def _confirm_destination(self, path: str) -> None:
@@ -451,6 +462,9 @@ class MainWindow(QMainWindow):
     def _on_typing_current_file(self, relative_path: str) -> None:
         self.queue_tab.set_current_file(relative_path)
         self.queue_tab.update_item_status(relative_path, FileStatus.IN_PROGRESS.value)
+
+    def _on_typing_diagnostic(self, message: str) -> None:
+        self._set_status(message)
 
     def _on_typing_finished(self, success: bool, message: str) -> None:
         for item in self._queue:

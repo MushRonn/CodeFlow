@@ -46,9 +46,11 @@ Run the automated tests with:
    Emergency Stop buttons.
 
 Use **Session History** to inspect saved sessions and restore an interrupted
-queue. During typing, CodeFlow saves and verifies a checkpoint every 100
-characters; a retry can resume only when the destination exactly matches that
-saved prefix, or restart the incomplete file after explicit confirmation.
+queue. Before continuing past the first keyboard character, CodeFlow saves the
+destination and verifies that exact first-character prefix. It then saves and
+verifies checkpoints every 100 characters. A retry can resume only when the
+destination exactly matches its saved prefix, or restart the incomplete file
+after explicit confirmation.
 Completed outputs are saved and checked against the source text (uniform
 LF/CRLF line endings are checked exactly). A destination already matching its
 source is preserved instead of being typed over again.
@@ -66,8 +68,9 @@ The database is `database\codeflow.sqlite3`; settings are stored in
 - Real Windows `SendInput` keyboard events, layout-independent Unicode,
   configurable WPM and Realistic/Balanced/Instant modes, pause/resume/stop,
   per-character foreground checks, and live queue progress. Input is bound to
-  the VS Code window opened for the destination, and the editor group is
-  selected once before character input begins.
+  the VS Code window whose title identifies the full destination path; the
+  editor group is selected once, and the first inserted character is confirmed
+  from the saved document before typing continues.
 - VS Code file opening, explicit per-file destination confirmation,
   temporary session-only editor settings, auto-save, and exact post-save text
   verification for LF and CRLF files.

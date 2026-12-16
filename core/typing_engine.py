@@ -143,25 +143,78 @@ class WindowsKeyboard:
         self._target_hwnd: int | None = None
 
     def _send(self, virtual_key: int, scan_code: int, flags: int) -> None:
-        event = self._input_type()
-        event.type = self._INPUT_KEYBOARD
-        event.ki.wVk = virtual_key
-        event.ki.wScan = scan_code
-        event.ki.dwFlags = flags
-        sent = self._user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(event))
-        if sent != 1:
+        self._send_events([(virtual_key, scan_code, flags)])
+
+    def _send_events(self, events: list[tuple[int, int, int]]) -> None:
+        input_events = (self._input_type * len(events))()
+        for event, (virtual_key, scan_code, flags) in zip(input_events, events):
+            event.type = self._INPUT_KEYBOARD
+            event.ki.wVk = virtual_key
+            event.ki.wScan = scan_code
+            event.ki.dwFlags = flags
+        sent = self._user32.SendInput(
+            len(input_events), input_events, ctypes.sizeof(self._input_type)
+        )
+        if sent != len(input_events):
             error = ctypes.get_last_error()
+            if 0 < sent < len(events):
+                self._release_partially_sent_keys(events[:sent])
             logger.error(
-                "SendInput rejected keyboard event vk=0x%02X scan=0x%04X "
-                "flags=0x%X error=%d",
-                virtual_key,
-                scan_code,
-                flags,
+                "SendInput accepted %d/%d events; last event vk=0x%02X "
+                "scan=0x%04X flags=0x%X error=%d",
+                sent,
+                len(input_events),
+                events[-1][0],
+                events[-1][1],
+                events[-1][2],
                 error,
             )
             raise TypingError(
-                f"Windows rejected a keyboard event (SendInput error {error}). "
+                f"Windows accepted {sent} of {len(input_events)} keyboard events "
+                f"(SendInput error {error}). "
                 "Check that VS Code is not running elevated."
+            )
+        logger.debug("SendInput accepted all %d keyboard event(s)", sent)
+
+    def _release_partially_sent_keys(
+        self, accepted_events: list[tuple[int, int, int]]
+    ) -> None:
+        pressed: list[tuple[int, int, int]] = []
+        for virtual_key, scan_code, flags in accepted_events:
+            identity = (virtual_key, scan_code)
+            if flags & self._KEYEVENTF_KEYUP:
+                for index in range(len(pressed) - 1, -1, -1):
+                    if pressed[index][:2] == identity:
+                        pressed.pop(index)
+                        break
+            else:
+                pressed.append((virtual_key, scan_code, flags))
+        if not pressed:
+            return
+        release_events = (self._input_type * len(pressed))()
+        for event, (virtual_key, scan_code, flags) in zip(
+            release_events, reversed(pressed)
+        ):
+            event.type = self._INPUT_KEYBOARD
+            event.ki.wVk = virtual_key
+            event.ki.wScan = scan_code
+            event.ki.dwFlags = flags | self._KEYEVENTF_KEYUP
+        released = self._user32.SendInput(
+            len(release_events),
+            release_events,
+            ctypes.sizeof(self._input_type),
+        )
+        if released != len(release_events):
+            logger.error(
+                "Could not release %d partially submitted key(s); "
+                "Windows released %d",
+                len(release_events),
+                released,
+            )
+        else:
+            logger.warning(
+                "Released %d key(s) after partial SendInput acceptance",
+                released,
             )
 
     def bind_target(self, destination: Path) -> bool:
@@ -239,7 +292,7 @@ class WindowsKeyboard:
                 return False
             title_buffer = ctypes.create_unicode_buffer(1024)
             self._user32.GetWindowTextW(hwnd, title_buffer, len(title_buffer))
-            return destination.name.casefold() in title_buffer.value.casefold()
+            return _title_matches_destination(title_buffer.value, destination)
         finally:
             kernel32.CloseHandle(process)
 
@@ -247,30 +300,16 @@ class WindowsKeyboard:
         self._send(virtual_key, 0, 0 if pressed else self._KEYEVENTF_KEYUP)
 
     def _press_key(self, virtual_key: int) -> None:
-        self._key(virtual_key, True)
-        try:
-            self._key(virtual_key, False)
-        except TypingError:
-            try:
-                self._key(virtual_key, False)
-            except TypingError:
-                logger.exception("Could not release virtual key 0x%02X", virtual_key)
-            raise
+        self._send_events([
+            (virtual_key, 0, 0),
+            (virtual_key, 0, self._KEYEVENTF_KEYUP),
+        ])
 
     def _send_unicode_character(self, codepoint: int) -> None:
-        self._send(0, codepoint, self._KEYEVENTF_UNICODE)
-        try:
-            self._send(
-                0, codepoint, self._KEYEVENTF_UNICODE | self._KEYEVENTF_KEYUP
-            )
-        except TypingError:
-            try:
-                self._send(
-                    0, codepoint, self._KEYEVENTF_UNICODE | self._KEYEVENTF_KEYUP
-                )
-            except TypingError:
-                logger.exception("Could not release Unicode key event 0x%04X", codepoint)
-            raise
+        self._send_events([
+            (0, codepoint, self._KEYEVENTF_UNICODE),
+            (0, codepoint, self._KEYEVENTF_UNICODE | self._KEYEVENTF_KEYUP),
+        ])
 
     def type_character(self, character: str) -> None:
         if character == "\n":
@@ -282,8 +321,17 @@ class WindowsKeyboard:
                 self._send_unicode_character(codepoint)
             else:
                 value = codepoint - 0x10000
+                events: list[tuple[int, int, int]] = []
                 for surrogate in (0xD800 + (value >> 10), 0xDC00 + (value & 0x3FF)):
-                    self._send_unicode_character(surrogate)
+                    events.extend([
+                        (0, surrogate, self._KEYEVENTF_UNICODE),
+                        (
+                            0,
+                            surrogate,
+                            self._KEYEVENTF_UNICODE | self._KEYEVENTF_KEYUP,
+                        ),
+                    ])
+                self._send_events(events)
 
     def press_shortcut(self, shortcut: str) -> None:
         keys = {
@@ -296,11 +344,17 @@ class WindowsKeyboard:
             key = keys[shortcut]
         except KeyError as exc:
             raise ValueError(f"Unsupported shortcut: {shortcut}") from exc
-        self._key(self._VK_CONTROL, True)
-        try:
-            self._press_key(key)
-        finally:
-            self._key(self._VK_CONTROL, False)
+        self._send_events([
+            (self._VK_CONTROL, 0, 0),
+            (key, 0, 0),
+            (key, 0, self._KEYEVENTF_KEYUP),
+            (self._VK_CONTROL, 0, self._KEYEVENTF_KEYUP),
+        ])
+
+
+def _title_matches_destination(title: str, destination: Path) -> bool:
+    expected = str(destination.resolve()).casefold()
+    return expected in title.casefold()
 
 
 class TypingEngine:
@@ -314,6 +368,7 @@ class TypingEngine:
         progress: Callable[[TypingProgress], None] | None = None,
         checkpoint: Callable[[TypingCheckpoint], None] | None = None,
         checkpoint_interval: int = 100,
+        diagnostic: Callable[[str], None] | None = None,
     ) -> None:
         if wpm < 1:
             raise ValueError("WPM must be positive.")
@@ -325,6 +380,7 @@ class TypingEngine:
         self.progress = progress
         self.checkpoint = checkpoint
         self.checkpoint_interval = checkpoint_interval
+        self.diagnostic = diagnostic
         self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume.set()
@@ -418,10 +474,20 @@ class TypingEngine:
             resume_from,
             self.mode.value,
         )
+        if self.diagnostic is not None:
+            self.diagnostic(
+                f"Typing started: {total} source characters; "
+                f"resume position {resume_from}"
+            )
         try:
             self._check_active(destination)
             self.keyboard.focus_editor(destination)
             self._check_active(destination)
+            if self.diagnostic is not None:
+                self.diagnostic(
+                    "Editor group selected; active VS Code title still "
+                    "matches the exact destination path"
+                )
             if replace_existing:
                 logger.info("Selecting existing destination contents for replacement")
                 self.keyboard.press_shortcut("A")
@@ -434,17 +500,49 @@ class TypingEngine:
             for character in normalized[resume_from:]:
                 self._wait(self._delay(character), destination)
                 self._check_active(destination)
+                if typed == resume_from and self.diagnostic is not None:
+                    self.diagnostic(
+                        f"Submitting first character at source index {typed}"
+                    )
+                    logger.info(
+                        "Sending first keyboard character to %s at source index %d",
+                        destination,
+                        typed,
+                    )
                 self.keyboard.type_character(character)
                 typed += 1
-                logger.info(
-                    "Keyboard API accepted character %d/%d at line %d, column %d "
-                    "for %s; document insertion awaits verification",
+                logger.debug(
+                    "Keyboard input submitted through character %d/%d at "
+                    "line %d, column %d for %s; document receipt awaits save "
+                    "verification",
                     typed,
                     total,
                     line,
                     column,
                     destination,
                 )
+                if typed == resume_from + 1:
+                    logger.info(
+                        "Windows SendInput accepted the first character event for "
+                        "%s; VS Code document receipt is not yet confirmed",
+                        destination,
+                    )
+                    if self.diagnostic is not None:
+                        self.diagnostic(
+                            "First keyboard event accepted by Windows; "
+                            "document receipt not yet confirmed"
+                        )
+                if typed == resume_from + 1 or typed % self.checkpoint_interval == 0:
+                    logger.info(
+                        "Keyboard input submitted through character %d/%d at "
+                        "line %d, column %d for %s; document receipt awaits save "
+                        "verification",
+                        typed,
+                        total,
+                        line,
+                        column,
+                        destination,
+                    )
                 if self.progress is not None:
                     self.progress(
                         TypingProgress(
@@ -453,7 +551,10 @@ class TypingEngine:
                     )
                 if (
                     self.checkpoint is not None
-                    and typed % self.checkpoint_interval == 0
+                    and (
+                        typed == resume_from + 1
+                        or typed % self.checkpoint_interval == 0
+                    )
                     and typed < total
                 ):
                     self._check_active(destination)

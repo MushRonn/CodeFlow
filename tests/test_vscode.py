@@ -135,6 +135,7 @@ def test_typing_workspace_disables_editor_rewrites_and_restores_settings(
     assert document["settings"]["[php]"]["editor.autoClosingBrackets"] == "never"
     assert document["settings"]["editor.wordWrap"] == "on"
     assert document["settings"]["editor.smoothScrolling"] is True
+    assert document["settings"]["window.title"] == "${activeEditorLong}"
     assert document["settings"]["files.eol"] == "\r\n"
 
     controller.restore_typing_session()

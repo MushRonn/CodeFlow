@@ -196,6 +196,7 @@ class VSCodeController:
             **_EDITOR_AUTOMATION_SETTINGS,
             "files.encoding": "utf8",
             "files.eol": "\n",
+            "window.title": "${activeEditorLong}",
         }
         if follow_cursor:
             editor_settings.update(_EDITOR_TRACKING_SETTINGS)
@@ -288,16 +289,30 @@ class VSCodeController:
         timeout: float,
         cancelled: Callable[[], bool] | None = None,
     ) -> None:
+        logger.info(
+            "Waiting up to %.1f seconds for VS Code window title to identify "
+            "the exact active destination %s",
+            timeout,
+            destination.resolve(),
+        )
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if cancelled is not None and cancelled():
+                logger.warning(
+                    "VS Code activation wait cancelled for %s", destination
+                )
                 raise VSCodeError("Typing stopped by the user.")
             if self.keyboard.bind_target(destination):
                 logger.info("Target VS Code window is ready for %s", destination)
                 return
             time.sleep(0.1)
+        logger.error(
+            "Timed out waiting for VS Code title to identify exact destination %s",
+            destination.resolve(),
+        )
         raise VSCodeError(
-            f"VS Code did not become the foreground editor for {destination.name}. "
+            f"VS Code did not identify the exact destination editor for "
+            f"{destination}. "
             "Click the destination editor and retry."
         )
 
@@ -318,6 +333,7 @@ class VSCodeController:
         last_mismatch = ""
         while time.monotonic() < deadline:
             if cancelled is not None and cancelled():
+                logger.warning("Save verification cancelled for %s", destination)
                 raise VSCodeError("Typing stopped by the user.")
             try:
                 actual = destination.read_bytes().decode("utf-8-sig")
