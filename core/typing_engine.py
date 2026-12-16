@@ -369,6 +369,9 @@ class TypingEngine:
         checkpoint: Callable[[TypingCheckpoint], None] | None = None,
         checkpoint_interval: int = 100,
         diagnostic: Callable[[str], None] | None = None,
+        document_verifier: (
+            Callable[[Path, str, Callable[[], bool] | None], None] | None
+        ) = None,
     ) -> None:
         if wpm < 1:
             raise ValueError("WPM must be positive.")
@@ -381,6 +384,7 @@ class TypingEngine:
         self.checkpoint = checkpoint
         self.checkpoint_interval = checkpoint_interval
         self.diagnostic = diagnostic
+        self.document_verifier = document_verifier
         self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume.set()
@@ -463,6 +467,7 @@ class TypingEngine:
         if resume_from < 0 or resume_from > total:
             raise ValueError("Resume position is outside the source text.")
         typed = resume_from
+        document_verified = resume_from
         prefix = normalized[:resume_from]
         line = prefix.count("\n") + 1
         last_newline = prefix.rfind("\n")
@@ -511,6 +516,25 @@ class TypingEngine:
                     )
                 self.keyboard.type_character(character)
                 typed += 1
+                if self.document_verifier is not None:
+                    self.document_verifier(
+                        destination,
+                        normalized[:typed],
+                        self._stop.is_set,
+                    )
+                    self._check_active(destination)
+                    document_verified = typed
+                    if (
+                        typed == resume_from + 1
+                        or typed % self.checkpoint_interval == 0
+                    ):
+                        logger.info(
+                            "VS Code document confirmed through character %d/%d "
+                            "for %s",
+                            typed,
+                            total,
+                            destination,
+                        )
                 logger.debug(
                     "Keyboard input submitted through character %d/%d at "
                     "line %d, column %d for %s; document receipt awaits save "
@@ -574,11 +598,12 @@ class TypingEngine:
                     column += 1
         except Exception:
             logger.exception(
-                "Typing loop terminated for %s after keyboard API accepted "
-                "character %d/%d",
+                "Typing loop terminated for %s after Windows accepted character "
+                "%d/%d and VS Code document verification reached %d",
                 destination,
                 typed,
                 total,
+                document_verified,
             )
             raise
 

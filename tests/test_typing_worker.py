@@ -9,6 +9,7 @@ from core.models import ConflictPolicy, FileStatus, QueueItem
 from core.scanner import scan_project
 from core.settings import Settings
 from core.typing_engine import TypingMode
+from core.vscode import VSCodeController
 from database.sessions import SessionStore
 from ui.workers import TypingWorker
 
@@ -40,6 +41,15 @@ class FakeKeyboard:
             self.buffer = ""
         elif shortcut == "S" and self.destination is not None:
             self.destination.write_text(self.buffer, encoding="utf-8", newline="")
+
+
+@pytest.fixture(autouse=True)
+def use_simulated_editor_verification(monkeypatch):
+    monkeypatch.setattr(
+        VSCodeController,
+        "verify_editor_document",
+        lambda self, destination, expected_text, cancelled=None: None,
+    )
 
 
 def test_worker_types_saves_verifies_and_persists_file(tmp_path, monkeypatch):

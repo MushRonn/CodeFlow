@@ -1,0 +1,125 @@
+from __future__ import annotations
+
+import json
+import socket
+import threading
+
+import pytest
+
+from core.editor_bridge import EditorBridgeError, VSCodeEditorBridge
+
+
+def connect_fake_extension(bridge: VSCodeEditorBridge):
+    connection = socket.create_connection(("127.0.0.1", bridge.port), timeout=1)
+    stream = connection.makefile("rwb")
+    stream.write(
+        (
+            json.dumps({"type": "hello", "token": bridge.token}) + "\n"
+        ).encode("utf-8")
+    )
+    stream.flush()
+    ready = json.loads(stream.readline().decode("utf-8"))
+    assert ready == {"type": "ready", "token": bridge.token}
+    bridge.wait_for_connection(timeout=1)
+    return connection, stream
+
+
+def serve_state(stream, path, text, cursor_offset):
+    while True:
+        line = stream.readline()
+        if not line:
+            return
+        request = json.loads(line.decode("utf-8"))
+        if request.get("type") == "shutdown":
+            stream.write(
+                (
+                    json.dumps(
+                        {
+                            "type": "shutdownAck",
+                            "token": request["token"],
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            stream.flush()
+            return
+        stream.write(
+            (
+                json.dumps(
+                    {
+                        "id": request["id"],
+                        "token": request["token"],
+                        "path": str(path),
+                        "text": text,
+                        "cursorOffset": cursor_offset,
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        stream.flush()
+
+
+def test_bridge_verifies_live_document_text_and_utf16_caret(tmp_path):
+    destination = tmp_path / "main.js"
+    expected = "a😀b\n"
+    bridge = VSCodeEditorBridge()
+    connection, stream = connect_fake_extension(bridge)
+    server = threading.Thread(
+        target=serve_state,
+        args=(
+            stream,
+            destination.resolve(),
+            expected,
+            len(expected.encode("utf-16-le")) // 2,
+        ),
+        daemon=True,
+    )
+    server.start()
+
+    try:
+        bridge.verify_document(destination, expected, timeout=0.5)
+    finally:
+        bridge.close()
+        stream.close()
+        connection.close()
+
+
+def test_bridge_rejects_document_that_did_not_receive_keyboard_input(tmp_path):
+    destination = tmp_path / "main.py"
+    bridge = VSCodeEditorBridge()
+    connection, stream = connect_fake_extension(bridge)
+    server = threading.Thread(
+        target=serve_state,
+        args=(stream, destination.resolve(), "par", 3),
+        daemon=True,
+    )
+    server.start()
+
+    try:
+        with pytest.raises(EditorBridgeError, match="did not receive"):
+            bridge.verify_document(destination, "partial", timeout=0.12)
+    finally:
+        bridge.close()
+        stream.close()
+        connection.close()
+
+
+def test_bridge_stops_immediately_when_another_editor_is_active(tmp_path):
+    bridge = VSCodeEditorBridge()
+    connection, stream = connect_fake_extension(bridge)
+    server = threading.Thread(
+        target=serve_state,
+        args=(stream, tmp_path / "other.py", "", 0),
+        daemon=True,
+    )
+    server.start()
+
+    try:
+        with pytest.raises(EditorBridgeError, match="changed while typing"):
+            bridge.verify_document(tmp_path / "target.py", "x", timeout=0.5)
+    finally:
+        bridge.close()
+        stream.close()
+        connection.close()

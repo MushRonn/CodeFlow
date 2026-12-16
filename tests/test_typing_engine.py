@@ -57,6 +57,40 @@ def test_instant_mode_emits_keyboard_characters_and_progress(tmp_path):
     assert [item.typed for item in progress] == [1, 2, 3, 4, 5, 6]
 
 
+def test_document_verifier_confirms_each_character_before_continuing(tmp_path):
+    keyboard = FakeKeyboard()
+    verified = []
+    engine = TypingEngine(
+        keyboard,
+        mode=TypingMode.INSTANT,
+        document_verifier=lambda destination, text, cancelled: verified.append(text),
+    )
+
+    engine.type_text("ab\n", tmp_path / "main.py")
+
+    assert keyboard.characters == ["a", "b", "\n"]
+    assert verified == ["a", "ab", "ab\n"]
+
+
+def test_document_verification_failure_stops_before_next_character(tmp_path):
+    keyboard = FakeKeyboard()
+
+    def reject_second_character(destination, text, cancelled):
+        if text == "ab":
+            raise TypingError("VS Code did not receive the character.")
+
+    engine = TypingEngine(
+        keyboard,
+        mode=TypingMode.INSTANT,
+        document_verifier=reject_second_character,
+    )
+
+    with pytest.raises(TypingError, match="did not receive"):
+        engine.type_text("abc", tmp_path / "main.py")
+
+    assert keyboard.characters == ["a", "b"]
+
+
 def test_focus_loss_stops_before_sending_more_input(tmp_path):
     keyboard = FakeKeyboard()
     engine = TypingEngine(keyboard, mode=TypingMode.INSTANT)

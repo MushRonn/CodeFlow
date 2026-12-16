@@ -81,6 +81,42 @@ def test_open_destination_uses_typing_workspace(tmp_path, monkeypatch):
     ]
 
 
+def test_typing_session_launches_with_editor_bridge_extension(tmp_path, monkeypatch):
+    executable = tmp_path / "Code.exe"
+    executable.touch()
+    workspace_root = tmp_path / "workspaces"
+    monkeypatch.setattr("core.vscode.TYPING_WORKSPACE_ROOT", workspace_root)
+    destination = tmp_path / "out" / "main.py"
+    commands = []
+    controller = VSCodeController(FakeKeyboard())
+    workspace = controller.begin_typing_session(tmp_path / "out", "bridge-session", False)
+    controller.wait_for_active = lambda destination, timeout, cancelled=None: None
+    controller._editor_bridge.wait_for_connection = (
+        lambda timeout, cancelled=None: None
+    )
+    controller._editor_bridge.wait_for_editor = (
+        lambda destination, timeout, cancelled=None: None
+    )
+    monkeypatch.setattr("core.vscode.find_vscode_executable", lambda configured="": executable)
+    monkeypatch.setattr(
+        "core.vscode.subprocess.Popen",
+        lambda args, **kwargs: commands.append(args),
+    )
+
+    try:
+        controller.open_destination(destination, workspace_file=workspace)
+        assert commands[0][1:4] == [
+            "--new-window",
+            (
+                "--extensionDevelopmentPath="
+                + str(Path(__file__).resolve().parents[1] / "vscode_extension")
+            ),
+            str(workspace),
+        ]
+    finally:
+        controller.restore_typing_session()
+
+
 def test_save_verifies_exact_source_line_endings(tmp_path):
     destination = tmp_path / "out.py"
     destination.write_bytes(b"first\r\nsecond\r\n")
@@ -136,6 +172,8 @@ def test_typing_workspace_disables_editor_rewrites_and_restores_settings(
     assert document["settings"]["editor.wordWrap"] == "on"
     assert document["settings"]["editor.smoothScrolling"] is True
     assert document["settings"]["window.title"] == "${activeEditorLong}"
+    assert document["settings"]["codeflow.editorBridgePort"] == controller._editor_bridge.port
+    assert document["settings"]["codeflow.editorBridgeToken"] == controller._editor_bridge.token
     assert document["settings"]["files.eol"] == "\r\n"
 
     controller.restore_typing_session()
@@ -221,3 +259,11 @@ def test_save_refuses_when_vscode_is_not_foreground(tmp_path):
     keyboard.active = False
     with pytest.raises(VSCodeError, match="lost focus"):
         VSCodeController(keyboard).save_and_verify(destination, "")
+
+
+def test_document_verification_fails_closed_without_editor_bridge(tmp_path):
+    with pytest.raises(VSCodeError, match="bridge is not active"):
+        VSCodeController(FakeKeyboard()).verify_editor_document(
+            tmp_path / "out.py",
+            "expected",
+        )

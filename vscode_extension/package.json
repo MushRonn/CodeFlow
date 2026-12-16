@@ -1,0 +1,31 @@
+{
+  "name": "codeflow-editor-bridge",
+  "displayName": "CodeFlow Editor Bridge",
+  "description": "Reports active editor state to the local CodeFlow process for safe keyboard typing.",
+  "version": "1.0.0",
+  "publisher": "codeflow",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "CodeFlow Editor Bridge",
+      "properties": {
+        "codeflow.editorBridgePort": {
+          "type": "number",
+          "default": 0,
+          "scope": "window"
+        },
+        "codeflow.editorBridgeToken": {
+          "type": "string",
+          "default": "",
+          "scope": "window"
+        }
+      }
+    }
+  }
+}

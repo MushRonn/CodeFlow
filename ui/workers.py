@@ -101,14 +101,15 @@ class TypingWorker(QObject):
         self._confirmation = threading.Event()
         self._decision: str | None = None
         self._cancelled = threading.Event()
+        self.vscode = VSCodeController(keyboard, settings.code_executable)
         self.engine = TypingEngine(
             keyboard,
             wpm=settings.estimate_wpm,
             mode=TypingMode(settings.typing_mode),
             progress=self.progress.emit,
             diagnostic=self._typing_diagnostic,
+            document_verifier=self.vscode.verify_editor_document,
         )
-        self.vscode = VSCodeController(keyboard, settings.code_executable)
 
     def _report_stage(self, stage: str, details: str = "") -> None:
         message = f"{stage}: {details}" if details else stage
@@ -419,6 +420,10 @@ class TypingWorker(QObject):
                 self._report_stage(
                     "destination_opened",
                     f"{record.relative_path}: {opened_target}",
+                )
+                self._report_stage(
+                    "target_editor_confirmed",
+                    f"VS Code editor API identifies {destination}",
                 )
                 self.vscode.wait_for_active(
                     destination, 300, self._cancelled.is_set

@@ -37,9 +37,11 @@ Run the automated tests with:
 4. Open **Queue**, select **Start Typing** or press **F9**.
 5. For each file, review and confirm the displayed destination path. CodeFlow
    creates or resets the destination file according to the selected conflict
-   policy, opens it in a new VS Code window, and waits until that editor is
-   foreground before sending keyboard input. Once a save is verified, it
-   proceeds to the next queued file.
+   policy, opens it in a new VS Code window, and confirms the active editor
+   through CodeFlow's temporary VS Code companion extension before sending
+   keyboard input. Every character is checked against the in-memory document
+   and caret before typing continues. Once a save is verified, it proceeds to
+   the next queued file.
 6. Press **F10** to show/hide CodeFlow. Showing the window during a session pauses
    typing. Press **F8** after returning to the destination editor to resume;
    **Esc** stops during an active typing session. The queue also has Pause and
@@ -68,9 +70,11 @@ The database is `database\codeflow.sqlite3`; settings are stored in
 - Real Windows `SendInput` keyboard events, layout-independent Unicode,
   configurable WPM and Realistic/Balanced/Instant modes, pause/resume/stop,
   per-character foreground checks, and live queue progress. Input is bound to
-  the VS Code window whose title identifies the full destination path; the
-  editor group is selected once, and the first inserted character is confirmed
-  from the saved document before typing continues.
+  the VS Code window whose title identifies the full destination path. A
+  temporary companion extension additionally confirms the active editor path,
+  exact in-memory document text, and caret after every keyboard character. The
+  extension is read-only; source text is still entered only through Windows
+  keyboard events.
 - VS Code file opening, explicit per-file destination confirmation,
   temporary session-only editor settings, auto-save, and exact post-save text
   verification for LF and CRLF files.
@@ -89,12 +93,12 @@ The database is `database\codeflow.sqlite3`; settings are stored in
 - CodeFlow never uses the clipboard to enter source text. It never writes to the
   selected source tree. Source hashes are checked after scanning and again
   before typing; source/destination overlap and same-file links are rejected.
-- Typing is stopped if the foreground process is not VS Code or the window
-  title no longer contains the target filename. VS Code does not expose a
-  reliable active-editor full path through its command-line interface, so the
-  per-file prompt requires you to verify the exact destination path. A user can
-  still switch editors within VS Code after confirmation; CodeFlow cannot
-  completely prevent manual interference.
+- Typing is stopped if the foreground process/window is wrong, the companion
+  extension reports a different active document, or the document/caret does
+  not match the just-submitted character. The extension runs only in the
+  temporary typing workspace and communicates with CodeFlow over an
+  authenticated loopback socket; if it cannot connect, no keyboard input is
+  sent.
 - CodeFlow temporarily selects UTF-8 and the source file's uniform LF or CRLF
   setting in its dedicated workspace. Verification compares decoded text
   exactly; source encodings/BOMs are not preserved. Mixed and CR-only line

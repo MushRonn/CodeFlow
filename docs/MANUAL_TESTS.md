@@ -23,7 +23,7 @@ Win32 input injection, global hotkey delivery, or Windows restart behavior.
 | # | Test | Expected |
 |---|------|----------|
 | 10 | Start typing with VS Code missing or the executable path invalid | Clear error; no keyboard input is sent. |
-| 11 | Start typing a file with VS Code open | CodeFlow confirms the destination path, then opens that queued file in a new VS Code window. |
+| 11 | Start typing a file with VS Code open | CodeFlow launches its temporary companion extension, confirms the exact active editor path, then opens that queued file in a new VS Code window. |
 | 12 | At the per-file prompt, select Stop | No source text is typed; file is marked interrupted. |
 | 13 | Confirm a file, then keep focus outside its VS Code editor | Typing waits; it does not type into CodeFlow or another application. |
 | 14 | Confirm, then allow the new VS Code destination editor to become foreground | Characters appear one at a time; the clipboard is not changed by CodeFlow. |
@@ -61,13 +61,15 @@ Win32 input injection, global hotkey delivery, or Windows restart behavior.
 | 41 | Queue two or more new text files in different folders and type them | After each verified save, the next destination file is created and opened automatically; all saved contents match their sources. |
 | 42 | Overwrite an existing destination whose line ending differs from the source | After the explicit overwrite and per-file confirmation, the existing target is reset before VS Code opens it; saved text and LF/CRLF match the source exactly. |
 | 43 | Interrupt after a checkpoint, then resume | The saved prefix remains intact; retry continues from its verified character position and produces an exact final file. |
-| 44 | Simulate dropped keyboard input after a checkpoint | The next save verification reports the first mismatch, leaves the partial file in place, and does not advance the persisted checkpoint. |
+| 44 | Simulate dropped keyboard input at any character | The companion extension detects that the in-memory document/caret did not receive the submitted character, stops before the next character, and leaves the last verified checkpoint intact. |
 | 45 | Simulate elapsed typing time beyond 45 minutes | The typing engine continues without a whole-session timeout; checkpoints and final verification remain active. |
 | 46 | Keep the destination editor focused throughout typing | CodeFlow selects the editor group once before typing and does not inject editor-switch shortcuts between characters. |
 | 47 | Run the exact Travel Weather Planner sample through CodeFlow ten times in VS Code | Each saved destination is byte-for-byte identical to its UTF-8 source, including line endings, indentation, punctuation, and the final newline; every run verifies its first character before continuing. |
 | 48 | Type 10-, 100-, and 1,000-character files plus nested code and punctuation/Unicode | Each destination is read from disk after the first character and after save, then compared with its original source; any mismatch fails the file and preserves the partial output. |
-| 49 | Simulate Windows accepting the first event without the destination document receiving it | CodeFlow records the API acceptance, detects the empty/mismatched saved destination immediately, sends no second character, and records the exact failure stage. |
+| 49 | Simulate Windows accepting a keyboard event without the destination document receiving it | CodeFlow records API acceptance separately from document receipt, reports the exact mismatch, sends no subsequent character, and leaves the last verified checkpoint intact. |
 | 50 | Open a same-basename file from another folder or leave another file active | CodeFlow requires the exact destination path in VS Code's active-editor title and refuses to type into an ambiguous/mismatched document. |
+| 51 | Disable or prevent activation of the temporary companion extension | CodeFlow fails closed before sending keyboard input and reports that editor verification is unavailable. |
+| 52 | Keep the editor active while typing a long file with the companion extension | Every character is confirmed in the active VS Code document and the caret position advances; the final saved file exactly matches the source. |
 
 If a destination mismatch or focus error occurs, stop immediately, inspect the
 destination file, and use **Retry Failed** only after confirming the path.

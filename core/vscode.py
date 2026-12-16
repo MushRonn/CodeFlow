@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 from collections.abc import Callable
 
+from .editor_bridge import EditorBridgeError, VSCodeEditorBridge
 from .typing_engine import KeyboardBackend
 
 logger = logging.getLogger(__name__)
@@ -170,6 +171,7 @@ class VSCodeController:
         self._typing_owner: Path | None = None
         self._typing_settings: dict[str, object] = {}
         self._destination_root: Path | None = None
+        self._editor_bridge: VSCodeEditorBridge | None = None
 
     @property
     def typing_workspace(self) -> Path | None:
@@ -191,22 +193,27 @@ class VSCodeController:
         self._typing_workspace = workspace_path
         self._typing_owner = workspace_path.with_suffix(".owner.json")
         self._destination_root = destination_root.resolve()
+        self._editor_bridge = VSCodeEditorBridge()
         editor_settings = _EDITOR_AUTOMATION_SETTINGS.copy()
         self._typing_settings = {
             **_EDITOR_AUTOMATION_SETTINGS,
             "files.encoding": "utf8",
             "files.eol": "\n",
             "window.title": "${activeEditorLong}",
+            "codeflow.editorBridgePort": self._editor_bridge.port,
+            "codeflow.editorBridgeToken": self._editor_bridge.token,
         }
         if follow_cursor:
             editor_settings.update(_EDITOR_TRACKING_SETTINGS)
             self._typing_settings.update(_EDITOR_TRACKING_SETTINGS)
         for language_id in _LANGUAGE_IDS:
             self._typing_settings[f"[{language_id}]"] = editor_settings.copy()
-        _atomic_write_json(self._typing_owner, {"pid": os.getpid()})
         try:
+            _atomic_write_json(self._typing_owner, {"pid": os.getpid()})
             self._write_typing_workspace()
         except Exception:
+            self._editor_bridge.close()
+            self._editor_bridge = None
             self._typing_owner.unlink(missing_ok=True)
             self._typing_workspace = None
             self._typing_owner = None
@@ -256,6 +263,9 @@ class VSCodeController:
                 self._typing_owner.unlink()
             logger.info("Restored VS Code editor settings for %s", self._typing_workspace)
         finally:
+            if self._editor_bridge is not None:
+                self._editor_bridge.close()
+                self._editor_bridge = None
             self._typing_workspace = None
             self._typing_owner = None
             self._typing_settings = {}
@@ -272,6 +282,16 @@ class VSCodeController:
         executable = find_vscode_executable(self.executable)
         try:
             command = [str(executable), "--new-window"]
+            if self._editor_bridge is not None:
+                extension_path = (
+                    Path(__file__).resolve().parent.parent / "vscode_extension"
+                )
+                if not (extension_path / "package.json").is_file():
+                    raise VSCodeError(
+                        f"CodeFlow's VS Code companion extension is missing: "
+                        f"{extension_path}"
+                    )
+                command.append(f"--extensionDevelopmentPath={extension_path}")
             if workspace_file is not None:
                 command.append(str(workspace_file))
             command.extend(["--goto", f"{target}:1:1"])
@@ -281,7 +301,36 @@ class VSCodeController:
             raise VSCodeError(f"Could not open VS Code: {exc}") from exc
 
         self.wait_for_active(target, self.activation_timeout, cancelled)
+        if self._editor_bridge is not None:
+            try:
+                self._editor_bridge.wait_for_connection(
+                    self.activation_timeout, cancelled
+                )
+                self._editor_bridge.wait_for_editor(
+                    target, self.activation_timeout, cancelled
+                )
+            except EditorBridgeError as exc:
+                raise VSCodeError(str(exc)) from exc
         return target
+
+    def verify_editor_document(
+        self,
+        destination: Path,
+        expected_text: str,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        if self._editor_bridge is None:
+            raise VSCodeError(
+                "The VS Code editor bridge is not active; keyboard input is unsafe."
+            )
+        try:
+            self._editor_bridge.verify_document(
+                destination,
+                expected_text,
+                cancelled=cancelled,
+            )
+        except EditorBridgeError as exc:
+            raise VSCodeError(str(exc)) from exc
 
     def wait_for_active(
         self,
