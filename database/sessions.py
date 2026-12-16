@@ -251,17 +251,25 @@ class SessionStore:
             logger.warning("Recovered %d interrupted session file(s)", count)
         return count
 
-    def retry_file(self, session_id: str, relative_path: str) -> None:
+    def retry_file(
+        self,
+        session_id: str,
+        relative_path: str,
+        resume_checkpoint: bool = False,
+    ) -> None:
         with self._connect() as connection:
             cursor = connection.execute(
                 """
                 UPDATE session_files
-                SET status = ?, typed_chars = 0, error = '', updated_at = ?
+                SET status = ?,
+                    typed_chars = CASE WHEN ? THEN typed_chars ELSE 0 END,
+                    error = '', updated_at = ?
                 WHERE session_id = ? AND relative_path = ?
                     AND status IN (?, ?, ?)
                 """,
                 (
-                    FileStatus.PENDING.value, self._now(), session_id, relative_path,
+                    FileStatus.PENDING.value, int(resume_checkpoint), self._now(),
+                    session_id, relative_path,
                     FileStatus.FAILED.value, FileStatus.INTERRUPTED.value,
                     FileStatus.SKIPPED.value,
                 ),

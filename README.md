@@ -46,9 +46,12 @@ Run the automated tests with:
    Emergency Stop buttons.
 
 Use **Session History** to inspect saved sessions and restore an interrupted
-queue. Skipped, failed, and interrupted files can be retried from the beginning
-after an explicit overwrite confirmation. Completed outputs are saved and checked
-against the source text (uniform LF/CRLF line endings are checked exactly).
+queue. During typing, CodeFlow saves and verifies a checkpoint every 100
+characters; a retry can resume only when the destination exactly matches that
+saved prefix, or restart the incomplete file after explicit confirmation.
+Completed outputs are saved and checked against the source text (uniform
+LF/CRLF line endings are checked exactly). A destination already matching its
+source is preserved instead of being typed over again.
 
 The database is `database\codeflow.sqlite3`; settings are stored in
 `config\settings.json`; logs are in `logs\codeflow.log`.
@@ -62,7 +65,9 @@ The database is `database\codeflow.sqlite3`; settings are stored in
   asset copying, conflict Skip/Overwrite handling, and safe path checks.
 - Real Windows `SendInput` keyboard events, layout-independent Unicode,
   configurable WPM and Realistic/Balanced/Instant modes, pause/resume/stop,
-  per-character foreground checks, and live queue progress.
+  per-character foreground checks, and live queue progress. Input is bound to
+  the VS Code window opened for the destination, and the editor group is
+  refocused before each source character.
 - VS Code file opening, explicit per-file destination confirmation,
   temporary session-only editor settings, auto-save, and exact post-save text
   verification for LF and CRLF files.
@@ -70,8 +75,8 @@ The database is `database\codeflow.sqlite3`; settings are stored in
   typing. CodeFlow disables editor auto-indent, auto-closing pairs, and
   formatting triggers in its temporary workspace so keyboard events reproduce
   source text instead of invoking editor transformations.
-- SQLite session history, per-file status and retry counts, and interrupted
-  session recovery.
+- SQLite session history, per-file status, retry counts, verified character
+  checkpoints, and interrupted-session recovery.
 - Optional Ollama model discovery and advisory code analysis through localhost
   only. Built-in syntax checks cover Python and JSON. AI never writes files.
 - Local HTML preview for completed destination files.

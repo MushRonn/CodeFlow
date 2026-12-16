@@ -34,6 +34,10 @@ class FocusLostError(TypingError):
 class KeyboardBackend(Protocol):
     def is_target_active(self, destination: Path) -> bool: ...
 
+    def bind_target(self, destination: Path) -> bool: ...
+
+    def focus_editor(self, destination: Path) -> None: ...
+
     def type_character(self, character: str) -> None: ...
 
     def press_shortcut(self, shortcut: str) -> None: ...
@@ -45,6 +49,13 @@ class TypingProgress:
     total: int
     character: str
     elapsed_seconds: float
+
+
+@dataclass(frozen=True)
+class TypingCheckpoint:
+    typed: int
+    total: int
+    text: str
 
 
 @dataclass(frozen=True)
@@ -105,6 +116,7 @@ class WindowsKeyboard:
     _VK_CONTROL = 0x11
     _VK_A = 0x41
     _VK_S = 0x53
+    _VK_1 = 0x31
 
     def __init__(self) -> None:
         if os.name != "nt":
@@ -128,6 +140,7 @@ class WindowsKeyboard:
             ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int,
         )
         self._user32.GetWindowTextW.restype = ctypes.c_int
+        self._target_hwnd: int | None = None
 
     def _send(self, virtual_key: int, scan_code: int, flags: int) -> None:
         event = self._input_type()
@@ -143,10 +156,36 @@ class WindowsKeyboard:
                 "Check that VS Code is not running elevated."
             )
 
+    def bind_target(self, destination: Path) -> bool:
+        self._target_hwnd = None
+        hwnd = self._user32.GetForegroundWindow()
+        if not hwnd or not self._matches_target(hwnd, destination):
+            return False
+        self._target_hwnd = int(hwnd)
+        logger.info(
+            "Bound keyboard input to VS Code window 0x%X for %s",
+            self._target_hwnd,
+            destination,
+        )
+        return True
+
     def is_target_active(self, destination: Path) -> bool:
         hwnd = self._user32.GetForegroundWindow()
         if not hwnd:
             return False
+        if self._target_hwnd is not None and int(hwnd) != self._target_hwnd:
+            return False
+        return self._matches_target(hwnd, destination)
+
+    def focus_editor(self, destination: Path) -> None:
+        if not self.is_target_active(destination):
+            raise FocusLostError(
+                f"VS Code lost focus before the editor could be selected for "
+                f"{destination.name}."
+            )
+        self.press_shortcut("EDITOR")
+
+    def _matches_target(self, hwnd: int, destination: Path) -> bool:
         process_id = ctypes.c_ulong()
         self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
         if not process_id.value:
@@ -228,6 +267,8 @@ class WindowsKeyboard:
         keys = {
             "A": self._VK_A,
             "S": self._VK_S,
+            "EDITOR": self._VK_1,
+            "END": 0x23,
         }
         try:
             key = keys[shortcut]
@@ -249,13 +290,19 @@ class TypingEngine:
         wpm: int = 60,
         mode: TypingMode = TypingMode.BALANCED,
         progress: Callable[[TypingProgress], None] | None = None,
+        checkpoint: Callable[[TypingCheckpoint], None] | None = None,
+        checkpoint_interval: int = 100,
     ) -> None:
         if wpm < 1:
             raise ValueError("WPM must be positive.")
+        if checkpoint_interval < 1:
+            raise ValueError("Checkpoint interval must be positive.")
         self.keyboard = keyboard
         self.wpm = wpm
         self.mode = mode
         self.progress = progress
+        self.checkpoint = checkpoint
+        self.checkpoint_interval = checkpoint_interval
         self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume.set()
@@ -325,18 +372,28 @@ class TypingEngine:
         text: str,
         destination: Path,
         replace_existing: bool = True,
+        resume_from: int = 0,
     ) -> TypingResult:
         normalized = text.replace("\r\n", "\n").replace("\r", "\n")
         started = time.monotonic()
         total = len(normalized)
-        typed = 0
+        if resume_from < 0 or resume_from > total:
+            raise ValueError("Resume position is outside the source text.")
+        typed = resume_from
+        self._check_active(destination)
+        self.keyboard.focus_editor(destination)
         self._check_active(destination)
         if replace_existing:
             self.keyboard.press_shortcut("A")
             self._check_active(destination)
+        elif resume_from:
+            self.keyboard.press_shortcut("END")
+            self._check_active(destination)
 
-        for character in normalized:
+        for character in normalized[resume_from:]:
             self._wait(self._delay(character), destination)
+            self._check_active(destination)
+            self.keyboard.focus_editor(destination)
             self._check_active(destination)
             self.keyboard.type_character(character)
             typed += 1
@@ -344,7 +401,20 @@ class TypingEngine:
                 self.progress(
                     TypingProgress(typed, total, character, time.monotonic() - started)
                 )
+            if (
+                self.checkpoint is not None
+                and typed % self.checkpoint_interval == 0
+                and typed < total
+            ):
+                self._check_active(destination)
+                self.checkpoint(TypingCheckpoint(typed, total, normalized[:typed]))
 
         elapsed = time.monotonic() - started
-        logger.info("Typed %d characters into %s in %.1f seconds", typed, destination, elapsed)
+        logger.info(
+            "Typed through character %d of %d into %s in %.1f seconds",
+            typed,
+            total,
+            destination,
+            elapsed,
+        )
         return TypingResult(typed, total, elapsed)

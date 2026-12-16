@@ -22,6 +22,12 @@ class FakeKeyboard:
     def is_target_active(self, destination: Path) -> bool:
         return self.active
 
+    def bind_target(self, destination: Path) -> bool:
+        return self.active
+
+    def focus_editor(self, destination: Path) -> None:
+        return None
+
     def type_character(self, character: str) -> None:
         raise AssertionError("This test must not type characters.")
 

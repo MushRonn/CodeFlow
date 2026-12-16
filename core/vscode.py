@@ -235,7 +235,6 @@ class VSCodeController:
             raise VSCodeError("The CodeFlow destination has not been configured.")
         document: dict[str, object] = {
             "name": self._destination_root.name,
-            "name": self._destination_root.name,
             "folders": [{"path": str(self._destination_root)}],
             "settings": self._typing_settings.copy(),
         }
@@ -291,8 +290,10 @@ class VSCodeController:
         while time.monotonic() < deadline:
             if cancelled is not None and cancelled():
                 raise VSCodeError("Typing stopped by the user.")
-            if self.keyboard.is_target_active(destination):
-                return
+            if self.keyboard.bind_target(destination):
+                self.keyboard.focus_editor(destination)
+                if self.keyboard.is_target_active(destination):
+                    return
             time.sleep(0.1)
         raise VSCodeError(
             f"VS Code did not become the foreground editor for {destination.name}. "
@@ -308,6 +309,9 @@ class VSCodeController:
     ) -> None:
         if not self.keyboard.is_target_active(destination):
             raise VSCodeError("VS Code lost focus before the destination could be saved.")
+        self.keyboard.focus_editor(destination)
+        if not self.keyboard.is_target_active(destination):
+            raise VSCodeError("VS Code lost focus before the destination could be saved.")
         self.keyboard.press_shortcut("S")
         deadline = time.monotonic() + timeout
         last_error: OSError | None = None
@@ -321,7 +325,7 @@ class VSCodeController:
                     logger.info("Verified saved destination %s", destination)
                     return
                 if not last_mismatch:
-                    last_mismatch = _describe_text_mismatch(expected_text, actual)
+                    last_mismatch = describe_text_mismatch(expected_text, actual)
             except OSError as exc:
                 last_error = exc
             except UnicodeError as exc:
@@ -335,7 +339,7 @@ class VSCodeController:
         )
 
 
-def _describe_text_mismatch(expected: str, actual: str) -> str:
+def describe_text_mismatch(expected: str, actual: str) -> str:
     limit = min(len(expected), len(actual))
     offset = next(
         (index for index in range(limit) if expected[index] != actual[index]),

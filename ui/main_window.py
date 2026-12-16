@@ -532,18 +532,54 @@ class MainWindow(QMainWindow):
         ]
         if not retryable:
             return
-        answer = QMessageBox.question(
-            self, "Retry files",
-            "Retry starts each selected file from the beginning and replaces its "
-            "destination contents. Continue?",
-        )
-        if answer != QMessageBox.StandardButton.Yes:
+        try:
+            records = {
+                record.relative_path: record
+                for record in self.session_store.list_files(self._session_id)
+            }
+        except sqlite3.Error as exc:
+            QMessageBox.critical(self, "Could not retry", str(exc))
             return
+        has_checkpoint = any(
+            records.get(item.entry.relative_path.as_posix()) is not None
+            and records[item.entry.relative_path.as_posix()].typed_chars > 0
+            for item in retryable
+        )
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Resume or restart files")
+        box.setText(
+            "Verified completed files will be left unchanged. Choose how to "
+            "continue the incomplete files."
+        )
+        box.setInformativeText(
+            "Resume uses only a saved destination that exactly matches its "
+            "verified checkpoint. Restart replaces the incomplete destination "
+            "and begins that file from the start."
+        )
+        resume_button = (
+            box.addButton("Resume Verified Checkpoint", QMessageBox.ButtonRole.AcceptRole)
+            if has_checkpoint else None
+        )
+        restart_button = box.addButton(
+            "Restart From Beginning", QMessageBox.ButtonRole.DestructiveRole
+        )
+        cancel_button = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(resume_button or restart_button)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is cancel_button or clicked not in {resume_button, restart_button}:
+            return
+        resume_checkpoint = clicked is resume_button
         try:
             empty_retries: list[QueueItem] = []
             for item in retryable:
                 relative = item.entry.relative_path.as_posix()
-                self.session_store.retry_file(self._session_id, relative)
+                self.session_store.retry_file(
+                    self._session_id,
+                    relative,
+                    resume_checkpoint=resume_checkpoint,
+                )
                 item.status = FileStatus.PENDING
                 item.conflict = item.destination.exists()
                 item.conflict_action = ConflictPolicy.OVERWRITE

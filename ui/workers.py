@@ -24,6 +24,7 @@ from core.scanner import detect_line_ending, scan_project
 from core.settings import Settings
 from core.typing_engine import (
     KeyboardBackend,
+    TypingCheckpoint,
     TypingEngine,
     TypingMode,
     TypingResult,
@@ -203,9 +204,55 @@ class TypingWorker(QObject):
                 )
         logger.info("Prepared empty destination file for keyboard typing: %s", destination)
 
+    @staticmethod
+    def _checkpoint_text(normalized_text: str, line_ending: str) -> str:
+        if line_ending == "CRLF":
+            return normalized_text.replace("\n", "\r\n")
+        return normalized_text
+
+    def _verify_resume_checkpoint(
+        self,
+        item: QueueItem,
+        destination: Path,
+        source_text: str,
+        checkpoint_chars: int,
+        line_ending: str,
+    ) -> None:
+        normalized = source_text.replace("\r\n", "\n").replace("\r", "\n")
+        if checkpoint_chars < 1 or checkpoint_chars > len(normalized):
+            raise ValueError(
+                f"Invalid saved checkpoint {checkpoint_chars} for "
+                f"{item.entry.relative_path}."
+            )
+        if destination.is_symlink() or not destination.is_file():
+            raise ValueError(
+                f"Cannot resume {item.entry.relative_path}: "
+                "the saved destination checkpoint is missing or unsafe."
+            )
+        actual = destination.read_bytes().decode("utf-8-sig")
+        expected = self._checkpoint_text(
+            normalized[:checkpoint_chars], line_ending
+        )
+        if actual != expected:
+            from core.vscode import describe_text_mismatch
+
+            raise ValueError(
+                f"Cannot resume {item.entry.relative_path}: the saved destination "
+                "does not match its verified checkpoint. "
+                f"{describe_text_mismatch(expected, actual)} "
+                "Choose Restart from Beginning to replace it."
+            )
+        logger.info(
+            "Verified resume checkpoint for %s at character %d/%d",
+            item.entry.relative_path,
+            checkpoint_chars,
+            len(normalized),
+        )
+
     @Slot()
     def run(self) -> None:
         active_item: QueueItem | None = None
+        active_checkpoint_chars = 0
         finished_success = False
         finished_message = ""
         try:
@@ -239,6 +286,31 @@ class TypingWorker(QObject):
                 line_ending = item.entry.line_ending
                 if line_ending == "unknown":
                     line_ending = detect_line_ending(source_text)
+                normalized_source = source_text.replace("\r\n", "\n").replace("\r", "\n")
+                expected_text = self._checkpoint_text(
+                    normalized_source, line_ending
+                )
+                if (
+                    destination.is_file()
+                    and not destination.is_symlink()
+                    and destination.read_bytes().decode("utf-8-sig") == expected_text
+                ):
+                    self.session_store.update_file(
+                        self.session_id,
+                        record.relative_path,
+                        FileStatus.COMPLETED,
+                        typed_chars=len(normalized_source),
+                    )
+                    item.status = FileStatus.COMPLETED
+                    logger.info(
+                        "Preserved already-correct destination without retyping: %s",
+                        destination,
+                    )
+                    active_item = None
+                    active_checkpoint_chars = 0
+                    continue
+                resume_from = record.typed_chars
+                active_checkpoint_chars = resume_from
                 if self.vscode.typing_workspace is None:
                     self.vscode.begin_typing_session(
                         self.destination_root,
@@ -255,7 +327,10 @@ class TypingWorker(QObject):
                 decision = self._confirm_destination(destination)
                 if decision == "skip":
                     self.session_store.update_file(
-                        self.session_id, record.relative_path, FileStatus.SKIPPED
+                        self.session_id,
+                        record.relative_path,
+                        FileStatus.SKIPPED,
+                        typed_chars=active_checkpoint_chars,
                     )
                     item.status = FileStatus.SKIPPED
                     active_item = None
@@ -263,6 +338,7 @@ class TypingWorker(QObject):
                 if decision != "type":
                     self.session_store.update_file(
                         self.session_id, record.relative_path, FileStatus.INTERRUPTED,
+                        typed_chars=active_checkpoint_chars,
                         error="Stopped before typing began",
                     )
                     item.status = FileStatus.INTERRUPTED
@@ -281,7 +357,16 @@ class TypingWorker(QObject):
                         f"Destination path changed while confirming "
                         f"{item.entry.relative_path}."
                     )
-                self._prepare_destination_file(item, destination)
+                if resume_from:
+                    self._verify_resume_checkpoint(
+                        item,
+                        destination,
+                        source_text,
+                        resume_from,
+                        line_ending,
+                    )
+                else:
+                    self._prepare_destination_file(item, destination)
                 opened_target = self.vscode.open_destination(
                     destination,
                     self._cancelled.is_set,
@@ -310,13 +395,45 @@ class TypingWorker(QObject):
                 item.status = FileStatus.IN_PROGRESS
                 self.session_store.update_file(
                     self.session_id, record.relative_path, FileStatus.IN_PROGRESS,
+                    typed_chars=resume_from,
                     increment_attempt=True,
                 )
+
+                def save_checkpoint(checkpoint: TypingCheckpoint) -> None:
+                    checkpoint_text = self._checkpoint_text(
+                        checkpoint.text, line_ending
+                    )
+                    self.vscode.save_and_verify(
+                        destination,
+                        checkpoint_text,
+                        cancelled=self._cancelled.is_set,
+                    )
+                    self.session_store.update_file(
+                        self.session_id,
+                        record.relative_path,
+                        FileStatus.IN_PROGRESS,
+                        typed_chars=checkpoint.typed,
+                    )
+                    nonlocal active_checkpoint_chars
+                    active_checkpoint_chars = checkpoint.typed
+                    logger.info(
+                        "Verified typing checkpoint for %s at character %d/%d",
+                        record.relative_path,
+                        checkpoint.typed,
+                        checkpoint.total,
+                    )
+
+                self.engine.checkpoint = save_checkpoint
                 result: TypingResult = self.engine.type_text(
-                    source_text, destination, replace_existing=True
+                    source_text,
+                    destination,
+                    replace_existing=not bool(resume_from),
+                    resume_from=resume_from,
                 )
                 self.vscode.save_and_verify(
-                    destination, source_text, cancelled=self._cancelled.is_set
+                    destination,
+                    expected_text,
+                    cancelled=self._cancelled.is_set,
                 )
                 self.session_store.update_file(
                     self.session_id, record.relative_path, FileStatus.COMPLETED,
@@ -324,6 +441,7 @@ class TypingWorker(QObject):
                 )
                 item.status = FileStatus.COMPLETED
                 active_item = None
+                active_checkpoint_chars = 0
             unfinished = any(
                 item.status not in {FileStatus.COMPLETED, FileStatus.SKIPPED}
                 for item in self.queue
@@ -333,7 +451,18 @@ class TypingWorker(QObject):
             finished_success = True
             finished_message = session_status
         except Exception as exc:
-            logger.exception("Typing session %s stopped after an error", self.session_id)
+            active_path = (
+                active_item.entry.relative_path.as_posix()
+                if active_item is not None
+                else "<session>"
+            )
+            logger.exception(
+                "Typing session %s stopped on %s after verified character %d: %s",
+                self.session_id,
+                active_path,
+                active_checkpoint_chars,
+                exc,
+            )
             failure_message = str(exc)
             if active_item is not None and active_item.status not in {
                 FileStatus.COMPLETED, FileStatus.SKIPPED,
@@ -346,6 +475,7 @@ class TypingWorker(QObject):
                         self.session_id,
                         active_item.entry.relative_path.as_posix(),
                         active_item.status,
+                        typed_chars=active_checkpoint_chars,
                         error=str(exc),
                     )
                 except (KeyError, sqlite3.Error) as persistence_error:

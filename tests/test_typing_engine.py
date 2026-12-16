@@ -23,9 +23,16 @@ class FakeKeyboard:
         self.active = True
         self.characters: list[str] = []
         self.shortcuts: list[str] = []
+        self.editor_focuses = 0
 
     def is_target_active(self, destination: Path) -> bool:
         return self.active
+
+    def bind_target(self, destination: Path) -> bool:
+        return self.active
+
+    def focus_editor(self, destination: Path) -> None:
+        self.editor_focuses += 1
 
     def type_character(self, character: str) -> None:
         self.characters.append(character)
@@ -43,6 +50,7 @@ def test_instant_mode_emits_keyboard_characters_and_progress(tmp_path):
     result = engine.type_text("a\tb\r\né😀", target)
 
     assert keyboard.characters == ["a", "\t", "b", "\n", "é", "😀"]
+    assert keyboard.editor_focuses == 7
     assert keyboard.shortcuts == ["A"]
     assert (result.typed, result.total) == (6, 6)
     assert [item.typed for item in progress] == [1, 2, 3, 4, 5, 6]
@@ -191,6 +199,49 @@ def test_keyboard_injection_errors_are_not_suppressed(tmp_path):
     engine = TypingEngine(BrokenKeyboard(), mode=TypingMode.INSTANT)
     with pytest.raises(OSError, match="SendInput denied"):
         engine.type_text("x", tmp_path / "main.py")
+
+
+def test_checkpoints_include_exact_normalized_prefix_and_resume_position(tmp_path):
+    keyboard = FakeKeyboard()
+    checkpoints = []
+    engine = TypingEngine(
+        keyboard,
+        mode=TypingMode.INSTANT,
+        checkpoint=checkpoints.append,
+        checkpoint_interval=3,
+    )
+
+    result = engine.type_text("a\r\nb\tc", tmp_path / "main.py")
+
+    assert [item.typed for item in checkpoints] == [3]
+    assert [item.text for item in checkpoints] == ["a\nb"]
+    assert result.typed == result.total == 5
+
+    resumed_keyboard = FakeKeyboard()
+    resumed = TypingEngine(resumed_keyboard, mode=TypingMode.INSTANT)
+    resumed_result = resumed.type_text(
+        "a\nb\tc", tmp_path / "main.py", replace_existing=False, resume_from=3
+    )
+    assert resumed_keyboard.shortcuts == ["END"]
+    assert resumed_keyboard.characters == ["\t", "c"]
+    assert resumed_result.typed == resumed_result.total == 5
+
+
+def test_typing_has_no_fixed_45_minute_deadline(tmp_path, monkeypatch):
+    keyboard = FakeKeyboard()
+    engine = TypingEngine(keyboard, mode=TypingMode.INSTANT)
+    clock = [0.0]
+
+    def advance_clock():
+        value = clock[0]
+        clock[0] += 23 * 60
+        return value
+
+    monkeypatch.setattr("core.typing_engine.time.monotonic", advance_clock)
+    result = engine.type_text("long", tmp_path / "main.py")
+
+    assert keyboard.characters == list("long")
+    assert result.elapsed_seconds > 45 * 60
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Win32 INPUT structure")

@@ -60,6 +60,25 @@ def test_recovery_marks_in_progress_file_interrupted_and_retryable(tmp_path):
     assert recovered.list_files(session_id)[0].typed_chars == 0
 
 
+def test_retry_can_preserve_only_the_verified_checkpoint(tmp_path):
+    source = tmp_path / "source.py"
+    queue = [create_queue_item(source, tmp_path / "out" / "main.py")]
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    session_id = store.create_session(tmp_path, tmp_path / "out", queue)
+    store.update_file(
+        session_id, "main.py", FileStatus.FAILED, typed_chars=100
+    )
+
+    store.retry_file(session_id, "main.py", resume_checkpoint=True)
+    record = store.list_files(session_id)[0]
+    assert record.status is FileStatus.PENDING
+    assert record.typed_chars == 100
+
+    store.update_file(session_id, "main.py", FileStatus.FAILED, typed_chars=100)
+    store.retry_file(session_id, "main.py", resume_checkpoint=False)
+    assert store.list_files(session_id)[0].typed_chars == 0
+
+
 def test_session_refuses_source_changed_since_scan(tmp_path):
     source_root = tmp_path / "source"
     source_root.mkdir()

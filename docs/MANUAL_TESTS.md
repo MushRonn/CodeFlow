@@ -31,9 +31,9 @@ Win32 input injection, global hotkey delivery, or Windows restart behavior.
 | 16 | Switch focus to Notepad during typing | Typing stops before additional characters are sent and reports focus loss. |
 | 17 | Select Realistic, Balanced, and Instant modes at different WPM values | Realistic has the longest pauses, Balanced shorter pauses, Instant no intentional delays. |
 | 18 | Press F8 during a long file, then press F8 again | Typing pauses and resumes; progress remains accurate. |
-| 19 | Press Esc during a long file | Typing stops promptly; file is marked interrupted and can be retried from the beginning. |
+| 19 | Press Esc during a long file | Typing stops promptly; file is marked interrupted and offers verified-checkpoint resume or restart. |
 | 20 | Compare saved output with source | Decoded text, indentation, and uniform LF/CRLF line endings match exactly. |
-| 21 | Retry a skipped/failed/interrupted file | A confirmation warns that destination contents will be replaced; retry starts at the beginning. |
+| 21 | Retry a skipped/failed/interrupted file | Choose resume or restart; resume proceeds only when the saved destination exactly matches its verified checkpoint. |
 | 22 | Queue an empty file | It is created empty; it is not sent through the typing engine. |
 | 23 | Select and preview a saved HTML destination | The default browser opens the local destination file. |
 
@@ -60,6 +60,10 @@ Win32 input injection, global hotkey delivery, or Windows restart behavior.
 | 40 | Run a representative queue for an extended session and periodically pause/resume | No UI/worker crash; progress, file status, save verification, and stop/recovery remain responsive. |
 | 41 | Queue two or more new text files in different folders and type them | After each verified save, the next destination file is created and opened automatically; all saved contents match their sources. |
 | 42 | Overwrite an existing destination whose line ending differs from the source | After the explicit overwrite and per-file confirmation, the existing target is reset before VS Code opens it; saved text and LF/CRLF match the source exactly. |
+| 43 | Interrupt after a checkpoint, then resume | The saved prefix remains intact; retry continues from its verified character position and produces an exact final file. |
+| 44 | Simulate dropped keyboard input after a checkpoint | The next save verification reports the first mismatch, leaves the partial file in place, and does not advance the persisted checkpoint. |
+| 45 | Simulate elapsed typing time beyond 45 minutes | The typing engine continues without a whole-session timeout; checkpoints and final verification remain active. |
+| 46 | Focus the integrated terminal during typing | Before the next source character, CodeFlow returns focus to the destination editor group; it does not send source text to the terminal. |
 
 If a destination mismatch or focus error occurs, stop immediately, inspect the
 destination file, and use **Retry Failed** only after confirming the path.

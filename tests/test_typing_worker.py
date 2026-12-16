@@ -24,6 +24,12 @@ class FakeKeyboard:
     def is_target_active(self, destination: Path) -> bool:
         return self.destination is not None and destination == self.destination
 
+    def bind_target(self, destination: Path) -> bool:
+        return self.is_target_active(destination)
+
+    def focus_editor(self, destination: Path) -> None:
+        return None
+
     def type_character(self, character: str) -> None:
         self.characters.append(character)
         self.buffer += self.line_ending if character == "\n" else character
@@ -93,6 +99,142 @@ def test_worker_types_saves_verifies_and_persists_file(tmp_path, monkeypatch):
         opened_workspaces[0].read_text(encoding="utf-8")
     )["settings"] == {}
     assert not opened_workspaces[0].with_suffix(".owner.json").exists()
+
+
+def test_worker_resumes_only_from_a_saved_verified_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
+    )
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    source_text = "x" * 250
+    source_file = source_root / "main.js"
+    source_file.write_text(source_text, encoding="utf-8")
+    entry = scan_project(source_root).entries[0]
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    destination = destination_root / entry.relative_path
+    item = QueueItem(entry, destination)
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    session_id = store.create_session(source_root, destination_root, [item])
+
+    class InterruptedKeyboard(FakeKeyboard):
+        def type_character(self, character: str) -> None:
+            if len(self.characters) == 100:
+                raise OSError("simulated interruption after checkpoint")
+            super().type_character(character)
+
+    keyboard = InterruptedKeyboard()
+
+    def run_worker(keyboard):
+        worker = TypingWorker(
+            [item], Settings(typing_mode=TypingMode.INSTANT.value), session_id,
+            store, source_root, destination_root, keyboard,
+        )
+
+        def open_destination(path, cancelled=None, workspace_file=None):
+            keyboard.destination = path
+            if store.list_files(session_id)[0].typed_chars:
+                keyboard.buffer = path.read_text(encoding="utf-8")
+            if workspace_file is not None:
+                settings = json.loads(
+                    workspace_file.read_text(encoding="utf-8")
+                )["settings"]
+                keyboard.line_ending = settings["files.eol"]
+            return path.resolve()
+
+        worker.vscode.open_destination = open_destination
+        worker.vscode.wait_for_active = lambda path, timeout, cancelled=None: None
+        worker.destination_requested.connect(
+            lambda path: worker.answer_destination("type")
+        )
+        finished = []
+        worker.finished.connect(
+            lambda success, message: finished.append((success, message))
+        )
+        worker.run()
+        return finished
+
+    first_result = run_worker(keyboard)
+    record = store.list_files(session_id)[0]
+    assert first_result[0][0] is False
+    assert item.status is FileStatus.FAILED
+    assert record.status is FileStatus.FAILED
+    assert record.typed_chars == 100
+    assert destination.read_text(encoding="utf-8") == source_text[:100]
+
+    store.retry_file(session_id, "main.js", resume_checkpoint=True)
+    item.status = FileStatus.PENDING
+    resumed_keyboard = FakeKeyboard()
+    second_result = run_worker(resumed_keyboard)
+
+    assert second_result[0] == (True, "completed")
+    assert destination.read_text(encoding="utf-8") == source_text
+    assert resumed_keyboard.characters == list(source_text[100:])
+    assert store.list_files(session_id)[0].status is FileStatus.COMPLETED
+
+
+def test_worker_detects_silently_dropped_keyboard_input_at_checkpoint(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
+    )
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    source_text = "y" * 250
+    source_file = source_root / "main.js"
+    source_file.write_text(source_text, encoding="utf-8")
+    entry = scan_project(source_root).entries[0]
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    item = QueueItem(entry, destination_root / entry.relative_path)
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    session_id = store.create_session(source_root, destination_root, [item])
+
+    class DroppingKeyboard(FakeKeyboard):
+        def type_character(self, character: str) -> None:
+            self.characters.append(character)
+            if len(self.characters) <= 140:
+                self.buffer += character
+
+    keyboard = DroppingKeyboard()
+    worker = TypingWorker(
+        [item], Settings(typing_mode=TypingMode.INSTANT.value), session_id,
+        store, source_root, destination_root, keyboard,
+    )
+
+    def open_destination(path, cancelled=None, workspace_file=None):
+        keyboard.destination = path
+        return path.resolve()
+
+    worker.vscode.open_destination = open_destination
+    worker.vscode.wait_for_active = lambda path, timeout, cancelled=None: None
+    original_save_and_verify = worker.vscode.save_and_verify
+
+    def quick_save_and_verify(path, expected_text, timeout=10, cancelled=None):
+        return original_save_and_verify(
+            path, expected_text, timeout=0.01, cancelled=cancelled
+        )
+
+    worker.vscode.save_and_verify = quick_save_and_verify
+    worker.destination_requested.connect(
+        lambda path: worker.answer_destination("type")
+    )
+    finished = []
+    worker.finished.connect(
+        lambda success, message: finished.append((success, message))
+    )
+
+    worker.run()
+
+    record = store.list_files(session_id)[0]
+    assert finished[0][0] is False
+    assert item.status is FileStatus.FAILED
+    assert record.typed_chars == 100
+    assert record.status is FileStatus.FAILED
+    assert destination_root.joinpath("main.js").read_text(encoding="utf-8") == source_text[:140]
+    assert "First difference at character 140" in record.error
 
 
 def test_worker_marks_missing_focus_as_failed_without_continuing(tmp_path, monkeypatch):
@@ -359,7 +501,7 @@ def test_worker_resets_overwritten_destination_for_source_line_endings(
             "  };\n"
             "}\n",
         ),
-        ("long.txt", "x" * 5000),
+        ("long.txt", "x" * 12569),
         ("newlines.txt", "first\n\n\n\n\nlast\n\n"),
         ("tabs.js", "function f() {\n\tif (true) {\n        return '\\t';\n\t}\n}\n"),
         ("comments.html", "<!-- heading -->\n\n<div>\n  <!-- body -->\n\n  <span>text</span>\n</div>\n"),
