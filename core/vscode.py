@@ -1,0 +1,351 @@
+"""VS Code discovery, opening, and destination verification."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from collections.abc import Callable
+
+from .typing_engine import KeyboardBackend
+
+logger = logging.getLogger(__name__)
+
+TYPING_WORKSPACE_ROOT = (
+    Path(__file__).resolve().parent.parent / "config" / "typing_workspaces"
+)
+_LANGUAGE_IDS = (
+    "python", "php", "javascript", "javascriptreact", "typescript",
+    "typescriptreact", "html", "css", "java", "c", "cpp", "csharp",
+    "go", "rust", "ruby", "json", "xml", "yaml", "toml", "ini",
+    "sql", "markdown", "plaintext", "bat", "shellscript", "powershell",
+)
+_EDITOR_AUTOMATION_SETTINGS: dict[str, object] = {
+    "editor.autoIndent": "none",
+    "editor.autoClosingBrackets": "never",
+    "editor.autoClosingQuotes": "never",
+    "editor.autoClosingComments": "never",
+    "editor.autoClosingOvertype": "never",
+    "editor.autoSurround": "never",
+    "html.autoClosingTags": False,
+    "javascript.autoClosingTags": False,
+    "typescript.autoClosingTags": False,
+    "editor.linkedEditing": False,
+    "editor.formatOnType": False,
+    "editor.formatOnPaste": False,
+    "editor.formatOnSave": False,
+    "editor.codeActionsOnSave": {},
+    "editor.acceptSuggestionOnEnter": "off",
+    "editor.suggestOnTriggerCharacters": False,
+    "editor.quickSuggestions": False,
+    "editor.inlineSuggest.enabled": False,
+}
+_EDITOR_TRACKING_SETTINGS: dict[str, object] = {
+    "editor.wordWrap": "on",
+    "editor.wrappingIndent": "same",
+    "editor.cursorSurroundingLines": 3,
+    "editor.cursorSurroundingLinesStyle": "default",
+    "editor.smoothScrolling": True,
+}
+
+
+class VSCodeError(RuntimeError):
+    """Raised when the requested VS Code operation cannot be completed."""
+
+
+def _atomic_write_json(path: Path, document: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    try:
+        temporary.write_text(json.dumps(document, indent=2), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def recover_typing_workspaces() -> int:
+    """Clear session-only editor overrides left by an interrupted CodeFlow run."""
+    if not TYPING_WORKSPACE_ROOT.exists():
+        return 0
+    recovered = 0
+    for path in sorted(TYPING_WORKSPACE_ROOT.glob("codeflow-typing-*.code-workspace")):
+        owner_path = path.with_suffix(".owner.json")
+        if owner_path.exists():
+            try:
+                owner = json.loads(owner_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise VSCodeError(
+                    f"Could not inspect VS Code workspace owner {owner_path}: {exc}"
+                ) from exc
+            process_id = owner.get("pid") if isinstance(owner, dict) else None
+            if not isinstance(process_id, int) or process_id < 1:
+                raise VSCodeError(f"Invalid VS Code workspace owner file: {owner_path}")
+            if _process_is_running(process_id):
+                continue
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise VSCodeError(f"Could not recover VS Code workspace {path}: {exc}") from exc
+        if not isinstance(document, dict) or not isinstance(document.get("folders"), list):
+            raise VSCodeError(f"Could not recover invalid VS Code workspace {path}.")
+        document["settings"] = {}
+        _atomic_write_json(path, document)
+        if owner_path.exists():
+            owner_path.unlink()
+        recovered += 1
+    return recovered
+
+
+def _process_is_running(process_id: int) -> bool:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.c_ulong,
+    )
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel32.CloseHandle.restype = ctypes.c_int
+    handle = kernel32.OpenProcess(0x1000, False, process_id)
+    if not handle:
+        return False
+    kernel32.CloseHandle(handle)
+    return True
+
+
+def find_vscode_executable(configured: str = "") -> Path:
+    candidates: list[Path] = []
+    if configured.strip():
+        configured_path = Path(configured.strip().strip('"'))
+        if configured_path.is_file():
+            return configured_path
+        located = shutil.which(configured.strip())
+        if located:
+            candidates.append(Path(located))
+
+    for name in ("Code.exe", "code.exe"):
+        located = shutil.which(name)
+        if located:
+            candidates.append(Path(located))
+
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    program_files_x86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+    candidates.extend(
+        [
+            local / "Programs" / "Microsoft VS Code" / "Code.exe",
+            local / "Programs" / "Microsoft VS Code Insiders" / "Code - Insiders.exe",
+            program_files / "Microsoft VS Code" / "Code.exe",
+            program_files_x86 / "Microsoft VS Code" / "Code.exe",
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file() and candidate.suffix.casefold() == ".exe":
+            return candidate.resolve()
+    raise VSCodeError(
+        "Visual Studio Code could not be found. Install VS Code or set its "
+        "Code.exe path in Settings."
+    )
+
+
+class VSCodeController:
+    def __init__(
+        self,
+        keyboard: KeyboardBackend,
+        executable: str = "",
+        activation_timeout: float = 20.0,
+    ) -> None:
+        self.keyboard = keyboard
+        self.executable = executable
+        self.activation_timeout = activation_timeout
+        self._typing_workspace: Path | None = None
+        self._typing_owner: Path | None = None
+        self._typing_settings: dict[str, object] = {}
+        self._destination_root: Path | None = None
+
+    @property
+    def typing_workspace(self) -> Path | None:
+        return self._typing_workspace
+
+    def begin_typing_session(
+        self,
+        destination_root: Path,
+        session_id: str,
+        follow_cursor: bool,
+    ) -> Path:
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "", session_id)
+        if not safe_id:
+            raise ValueError("Typing session ID cannot be used as a workspace name.")
+        workspace_path = TYPING_WORKSPACE_ROOT / (
+            f"codeflow-typing-{safe_id}-{uuid.uuid4().hex}.code-workspace"
+        )
+
+        self._typing_workspace = workspace_path
+        self._typing_owner = workspace_path.with_suffix(".owner.json")
+        self._destination_root = destination_root.resolve()
+        editor_settings = _EDITOR_AUTOMATION_SETTINGS.copy()
+        self._typing_settings = {
+            **_EDITOR_AUTOMATION_SETTINGS,
+            "files.encoding": "utf8",
+            "files.eol": "\n",
+        }
+        if follow_cursor:
+            editor_settings.update(_EDITOR_TRACKING_SETTINGS)
+            self._typing_settings.update(_EDITOR_TRACKING_SETTINGS)
+        for language_id in _LANGUAGE_IDS:
+            self._typing_settings[f"[{language_id}]"] = editor_settings.copy()
+        _atomic_write_json(self._typing_owner, {"pid": os.getpid()})
+        try:
+            self._write_typing_workspace()
+        except Exception:
+            self._typing_owner.unlink(missing_ok=True)
+            self._typing_workspace = None
+            self._typing_owner = None
+            self._typing_settings = {}
+            raise
+        return workspace_path
+
+    def configure_typing_file(self, line_ending: str) -> None:
+        if self._typing_workspace is None:
+            raise VSCodeError("The CodeFlow typing workspace has not been started.")
+        if line_ending == "CRLF":
+            eol = "\r\n"
+        elif line_ending in {"LF", "none"}:
+            eol = "\n"
+        else:
+            raise VSCodeError(
+                f"VS Code cannot reproduce {line_ending} line endings exactly. "
+                "Convert this source file to LF or CRLF, then rescan."
+            )
+        self._typing_settings["files.eol"] = eol
+        self._write_typing_workspace()
+
+    def _write_typing_workspace(self) -> None:
+        if self._typing_workspace is None:
+            raise VSCodeError("The CodeFlow typing workspace has not been started.")
+        if self._destination_root is None:
+            raise VSCodeError("The CodeFlow destination has not been configured.")
+        document: dict[str, object] = {
+            "name": self._destination_root.name,
+            "name": self._destination_root.name,
+            "folders": [{"path": str(self._destination_root)}],
+            "settings": self._typing_settings.copy(),
+        }
+        _atomic_write_json(self._typing_workspace, document)
+
+    def restore_typing_session(self) -> None:
+        if self._typing_workspace is None:
+            return
+        try:
+            document = json.loads(self._typing_workspace.read_text(encoding="utf-8"))
+            if not isinstance(document, dict) or not isinstance(document.get("folders"), list):
+                raise VSCodeError(
+                    f"Could not restore invalid VS Code workspace {self._typing_workspace}."
+                )
+            document["settings"] = {}
+            _atomic_write_json(self._typing_workspace, document)
+            if self._typing_owner is not None and self._typing_owner.exists():
+                self._typing_owner.unlink()
+            logger.info("Restored VS Code editor settings for %s", self._typing_workspace)
+        finally:
+            self._typing_workspace = None
+            self._typing_owner = None
+            self._typing_settings = {}
+
+    def open_destination(
+        self,
+        destination: Path,
+        cancelled: Callable[[], bool] | None = None,
+        workspace_file: Path | None = None,
+    ) -> Path:
+        target = destination.resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        executable = find_vscode_executable(self.executable)
+        try:
+            command = [str(executable), "--new-window"]
+            if workspace_file is not None:
+                command.append(str(workspace_file))
+            command.extend(["--goto", f"{target}:1:1"])
+            subprocess.Popen(command, close_fds=True)
+        except OSError as exc:
+            raise VSCodeError(f"Could not open VS Code: {exc}") from exc
+
+        self.wait_for_active(target, self.activation_timeout, cancelled)
+        return target
+
+    def wait_for_active(
+        self,
+        destination: Path,
+        timeout: float,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if cancelled is not None and cancelled():
+                raise VSCodeError("Typing stopped by the user.")
+            if self.keyboard.is_target_active(destination):
+                return
+            time.sleep(0.1)
+        raise VSCodeError(
+            f"VS Code did not become the foreground editor for {destination.name}. "
+            "Click the destination editor and retry."
+        )
+
+    def save_and_verify(
+        self,
+        destination: Path,
+        expected_text: str,
+        timeout: float = 10.0,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        if not self.keyboard.is_target_active(destination):
+            raise VSCodeError("VS Code lost focus before the destination could be saved.")
+        self.keyboard.press_shortcut("S")
+        deadline = time.monotonic() + timeout
+        last_error: OSError | None = None
+        last_mismatch = ""
+        while time.monotonic() < deadline:
+            if cancelled is not None and cancelled():
+                raise VSCodeError("Typing stopped by the user.")
+            try:
+                actual = destination.read_bytes().decode("utf-8-sig")
+                if actual == expected_text:
+                    logger.info("Verified saved destination %s", destination)
+                    return
+                if not last_mismatch:
+                    last_mismatch = _describe_text_mismatch(expected_text, actual)
+            except OSError as exc:
+                last_error = exc
+            except UnicodeError as exc:
+                last_mismatch = f"saved file is not valid UTF-8 ({exc})"
+            time.sleep(0.1)
+        detail = f" ({last_error})" if last_error else ""
+        raise VSCodeError(
+            f"Saved contents do not match the source for {destination}{detail}. "
+            f"{last_mismatch} "
+            "The file is left in place for review."
+        )
+
+
+def _describe_text_mismatch(expected: str, actual: str) -> str:
+    limit = min(len(expected), len(actual))
+    offset = next(
+        (index for index in range(limit) if expected[index] != actual[index]),
+        limit,
+    )
+    expected_fragment = repr(expected[max(0, offset - 20):offset + 40])
+    actual_fragment = repr(actual[max(0, offset - 20):offset + 40])
+    return (
+        f"First difference at character {offset}; "
+        f"source length {len(expected)}, destination length {len(actual)}. "
+        f"Source near difference: {expected_fragment}; "
+        f"destination: {actual_fragment}."
+    )

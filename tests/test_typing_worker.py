@@ -1,0 +1,416 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from core.models import ConflictPolicy, FileStatus, QueueItem
+from core.scanner import scan_project
+from core.settings import Settings
+from core.typing_engine import TypingMode
+from database.sessions import SessionStore
+from ui.workers import TypingWorker
+
+
+class FakeKeyboard:
+    def __init__(self) -> None:
+        self.characters: list[str] = []
+        self.shortcuts: list[str] = []
+        self.buffer = ""
+        self.destination: Path | None = None
+        self.line_ending = "\n"
+
+    def is_target_active(self, destination: Path) -> bool:
+        return self.destination is not None and destination == self.destination
+
+    def type_character(self, character: str) -> None:
+        self.characters.append(character)
+        self.buffer += self.line_ending if character == "\n" else character
+
+    def press_shortcut(self, shortcut: str) -> None:
+        self.shortcuts.append(shortcut)
+        if shortcut == "A":
+            self.buffer = ""
+        elif shortcut == "S" and self.destination is not None:
+            self.destination.write_text(self.buffer, encoding="utf-8", newline="")
+
+
+def test_worker_types_saves_verifies_and_persists_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
+    )
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    source_file = source_root / "main.py"
+    source_file.write_text("print('done')\n", encoding="utf-8", newline="")
+    entry = scan_project(source_root).entries[0]
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    item = QueueItem(entry, destination_root / entry.relative_path)
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    session_id = store.create_session(source_root, destination_root, [item])
+    keyboard = FakeKeyboard()
+    worker = TypingWorker(
+        [item],
+        Settings(estimate_wpm=150, typing_mode=TypingMode.INSTANT.value),
+        session_id,
+        store,
+        source_root,
+        destination_root,
+        keyboard,
+    )
+    def open_destination(destination, cancelled=None, workspace_file=None):
+        keyboard.destination = destination
+        assert workspace_file is not None
+        opened_workspaces.append(workspace_file)
+        workspace_settings = json.loads(
+            workspace_file.read_text(encoding="utf-8")
+        )["settings"]
+        assert workspace_settings["editor.autoIndent"] == "none"
+        assert workspace_settings["editor.autoClosingBrackets"] == "never"
+        keyboard.line_ending = workspace_settings["files.eol"]
+        return destination.resolve()
+
+    opened_workspaces = []
+    worker.vscode.open_destination = open_destination
+    worker.vscode.wait_for_active = lambda destination, timeout, cancelled=None: None
+    worker.destination_requested.connect(
+        lambda path: worker.answer_destination("type")
+    )
+    finished = []
+    worker.finished.connect(lambda success, message: finished.append((success, message)))
+
+    worker.run()
+
+    assert finished == [(True, "completed")]
+    assert item.status is FileStatus.COMPLETED
+    assert keyboard.characters == list("print('done')\n")
+    assert keyboard.shortcuts == ["A", "S"]
+    assert (destination_root / "main.py").read_text(encoding="utf-8") == "print('done')\n"
+    assert store.list_files(session_id)[0].status is FileStatus.COMPLETED
+    assert json.loads(
+        opened_workspaces[0].read_text(encoding="utf-8")
+    )["settings"] == {}
+    assert not opened_workspaces[0].with_suffix(".owner.json").exists()
+
+
+def test_worker_marks_missing_focus_as_failed_without_continuing(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
+    )
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    source_file = source_root / "main.py"
+    source_file.write_text("print('x')", encoding="utf-8")
+    entry = scan_project(source_root).entries[0]
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    item = QueueItem(entry, destination_root / entry.relative_path)
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    session_id = store.create_session(source_root, destination_root, [item])
+    keyboard = FakeKeyboard()
+    worker = TypingWorker(
+        [item], Settings(typing_mode=TypingMode.INSTANT.value), session_id,
+        store, source_root, destination_root, keyboard,
+    )
+    opened_workspaces = []
+
+    def open_destination(destination, cancelled=None, workspace_file=None):
+        assert workspace_file is not None
+        opened_workspaces.append(workspace_file)
+        return destination.resolve()
+
+    worker.vscode.open_destination = open_destination
+    worker.vscode.wait_for_active = lambda destination, timeout, cancelled=None: None
+    worker.destination_requested.connect(
+        lambda path: worker.answer_destination("type")
+    )
+    worker.finished.connect(lambda success, message: None)
+    keyboard.is_target_active = lambda destination: False
+
+    worker.run()
+
+    assert item.status is FileStatus.FAILED
+    assert keyboard.characters == []
+    assert store.list_files(session_id)[0].status is FileStatus.FAILED
+    assert json.loads(
+        opened_workspaces[0].read_text(encoding="utf-8")
+    )["settings"] == {}
+    assert not opened_workspaces[0].with_suffix(".owner.json").exists()
+
+
+def test_worker_restores_workspace_when_stopped_before_typing(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
+    )
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    source_file = source_root / "main.py"
+    source_file.write_text("print('x')", encoding="utf-8")
+    entry = scan_project(source_root).entries[0]
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    destination = destination_root / entry.relative_path
+    destination.write_text("preserve on stop", encoding="utf-8")
+    item = QueueItem(
+        entry,
+        destination,
+        conflict=True,
+        conflict_action=ConflictPolicy.OVERWRITE,
+    )
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    session_id = store.create_session(source_root, destination_root, [item])
+    keyboard = FakeKeyboard()
+    worker = TypingWorker(
+        [item], Settings(typing_mode=TypingMode.INSTANT.value), session_id,
+        store, source_root, destination_root, keyboard,
+    )
+    opened_workspaces = []
+
+    def open_destination(destination, cancelled=None, workspace_file=None):
+        assert workspace_file is not None
+        opened_workspaces.append(workspace_file)
+        return destination.resolve()
+
+    worker.vscode.open_destination = open_destination
+    worker.vscode.wait_for_active = lambda destination, timeout, cancelled=None: None
+    requested_workspaces = []
+
+    def stop_before_typing(path):
+        requested_workspaces.append(worker.vscode.typing_workspace)
+        worker.answer_destination("stop")
+
+    worker.destination_requested.connect(stop_before_typing)
+    finished = []
+    worker.finished.connect(lambda success, message: finished.append((success, message)))
+
+    worker.run()
+
+    assert finished == [(True, "interrupted")]
+    assert item.status is FileStatus.INTERRUPTED
+    assert keyboard.characters == []
+    assert json.loads(
+        requested_workspaces[0].read_text(encoding="utf-8")
+    )["settings"] == {}
+    assert opened_workspaces == []
+    assert not requested_workspaces[0].with_suffix(".owner.json").exists()
+    assert item.destination.read_text(encoding="utf-8") == "preserve on stop"
+
+
+def test_worker_creates_and_types_each_next_file_after_previous_completes(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
+    )
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    (source_root / "first.py").write_text("first()\n", encoding="utf-8")
+    (source_root / "nested").mkdir()
+    (source_root / "nested" / "second.py").write_text(
+        "second()\n", encoding="utf-8"
+    )
+    entries = scan_project(source_root).entries
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    items = [
+        QueueItem(entry, destination_root / entry.relative_path)
+        for entry in entries
+    ]
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    session_id = store.create_session(source_root, destination_root, items)
+    keyboard = FakeKeyboard()
+    worker = TypingWorker(
+        items,
+        Settings(typing_mode=TypingMode.INSTANT.value),
+        session_id,
+        store,
+        source_root,
+        destination_root,
+        keyboard,
+    )
+    opened: list[Path] = []
+
+    def open_destination(destination, cancelled=None, workspace_file=None):
+        assert workspace_file is not None
+        assert destination.is_file()
+        assert destination.stat().st_size == 0
+        opened.append(destination)
+        keyboard.destination = destination
+        workspace_settings = json.loads(
+            workspace_file.read_text(encoding="utf-8")
+        )["settings"]
+        keyboard.line_ending = workspace_settings["files.eol"]
+        return destination.resolve()
+
+    def wait_for_active(destination, timeout, cancelled=None):
+        assert destination.is_file()
+        assert destination.stat().st_size == 0
+
+    worker.vscode.open_destination = open_destination
+    worker.vscode.wait_for_active = wait_for_active
+    worker.destination_requested.connect(
+        lambda path: worker.answer_destination("type")
+    )
+    finished = []
+    worker.finished.connect(lambda success, message: finished.append((success, message)))
+
+    worker.run()
+
+    assert finished == [(True, "completed")]
+    assert [path.relative_to(destination_root).as_posix() for path in opened] == [
+        "first.py",
+        "nested/second.py",
+    ]
+    assert [path.read_text(encoding="utf-8") for path in opened] == [
+        "first()\n",
+        "second()\n",
+    ]
+    assert all(item.status is FileStatus.COMPLETED for item in items)
+
+
+def test_worker_resets_overwritten_destination_for_source_line_endings(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
+    )
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    source_file = source_root / "overwrite.php"
+    source_file.write_bytes(b"<?php\nif (true) {\n}\n")
+    entry = scan_project(source_root).entries[0]
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    destination = destination_root / entry.relative_path
+    destination.write_bytes(b"old content\r\n")
+    item = QueueItem(
+        entry,
+        destination,
+        conflict=True,
+        conflict_action=ConflictPolicy.OVERWRITE,
+    )
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    session_id = store.create_session(source_root, destination_root, [item])
+    keyboard = FakeKeyboard()
+    worker = TypingWorker(
+        [item],
+        Settings(typing_mode=TypingMode.INSTANT.value),
+        session_id,
+        store,
+        source_root,
+        destination_root,
+        keyboard,
+    )
+
+    def open_destination(path, cancelled=None, workspace_file=None):
+        assert workspace_file is not None
+        assert path.is_file()
+        assert path.read_bytes() == b""
+        settings = json.loads(workspace_file.read_text(encoding="utf-8"))["settings"]
+        assert settings["files.eol"] == "\n"
+        keyboard.destination = path
+        keyboard.line_ending = settings["files.eol"]
+        return path.resolve()
+
+    worker.vscode.open_destination = open_destination
+    worker.vscode.wait_for_active = lambda path, timeout, cancelled=None: None
+    worker.destination_requested.connect(
+        lambda path: worker.answer_destination("type")
+    )
+    finished = []
+    worker.finished.connect(lambda success, message: finished.append((success, message)))
+
+    worker.run()
+
+    assert finished == [(True, "completed")]
+    assert destination.read_bytes() == source_file.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("filename", "source_text"),
+    [
+        (
+            "nested.py",
+            "class Outer:\r\n"
+            "    def method(self):\r\n"
+            "        def nested():\r\n"
+            "            if True:\r\n"
+            "                return {'value': 1}\r\n"
+            "        return nested()\r\n",
+        ),
+        (
+            "query.php",
+            "<?php\n"
+            "if ($ready) {\n"
+            "    if ($active) {\n"
+            "        $sql = \"SELECT id, full_name FROM allowed_students WHERE active = ?\";\n"
+            "    }\n"
+            "}\n",
+        ),
+        (
+            "objects.js",
+            "function outer() {\n"
+            "  return {\n"
+            "    nested: {\n"
+            "      run: () => ({ value: true }),\n"
+            "    },\n"
+            "  };\n"
+            "}\n",
+        ),
+        ("long.txt", "x" * 5000),
+        ("newlines.txt", "first\n\n\n\n\nlast\n\n"),
+        ("tabs.js", "function f() {\n\tif (true) {\n        return '\\t';\n\t}\n}\n"),
+        ("comments.html", "<!-- heading -->\n\n<div>\n  <!-- body -->\n\n  <span>text</span>\n</div>\n"),
+    ],
+)
+def test_worker_reproduces_source_text_exactly(
+    tmp_path, monkeypatch, filename, source_text
+):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
+    )
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    source_file = source_root / filename
+    source_file.write_bytes(source_text.encode("utf-8"))
+    entry = scan_project(source_root).entries[0]
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    item = QueueItem(entry, destination_root / entry.relative_path)
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    session_id = store.create_session(source_root, destination_root, [item])
+    keyboard = FakeKeyboard()
+    worker = TypingWorker(
+        [item],
+        Settings(typing_mode=TypingMode.INSTANT.value),
+        session_id,
+        store,
+        source_root,
+        destination_root,
+        keyboard,
+    )
+
+    def open_destination(destination, cancelled=None, workspace_file=None):
+        assert workspace_file is not None
+        settings = json.loads(workspace_file.read_text(encoding="utf-8"))["settings"]
+        assert settings["editor.autoIndent"] == "none"
+        assert settings["editor.formatOnType"] is False
+        keyboard.destination = destination
+        keyboard.line_ending = settings["files.eol"]
+        return destination.resolve()
+
+    worker.vscode.open_destination = open_destination
+    worker.vscode.wait_for_active = lambda destination, timeout, cancelled=None: None
+    worker.destination_requested.connect(
+        lambda path: worker.answer_destination("type")
+    )
+    finished = []
+    worker.finished.connect(lambda success, message: finished.append((success, message)))
+
+    worker.run()
+
+    assert finished == [(True, "completed")]
+    assert item.status is FileStatus.COMPLETED
+    assert item.destination.read_bytes() == source_file.read_bytes()

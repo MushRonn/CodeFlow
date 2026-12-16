@@ -1,0 +1,350 @@
+"""Foreground-guarded keyboard typing for CodeFlow."""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import os
+import random
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Protocol
+
+logger = logging.getLogger(__name__)
+
+
+class TypingMode(str, Enum):
+    REALISTIC = "Realistic"
+    BALANCED = "Balanced"
+    INSTANT = "Instant"
+
+
+class TypingError(RuntimeError):
+    """Raised when CodeFlow cannot safely send keyboard input."""
+
+
+class FocusLostError(TypingError):
+    """Raised when VS Code or the requested destination loses focus."""
+
+
+class KeyboardBackend(Protocol):
+    def is_target_active(self, destination: Path) -> bool: ...
+
+    def type_character(self, character: str) -> None: ...
+
+    def press_shortcut(self, shortcut: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class TypingProgress:
+    typed: int
+    total: int
+    character: str
+    elapsed_seconds: float
+
+
+@dataclass(frozen=True)
+class TypingResult:
+    typed: int
+    total: int
+    elapsed_seconds: float
+
+
+def _make_input_type() -> type[ctypes.Structure]:
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", ctypes.c_ushort),
+            ("wScan", ctypes.c_ushort),
+            ("dwFlags", ctypes.c_ulong),
+            ("time", ctypes.c_ulong),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", ctypes.c_long),
+            ("dy", ctypes.c_long),
+            ("mouseData", ctypes.c_ulong),
+            ("dwFlags", ctypes.c_ulong),
+            ("time", ctypes.c_ulong),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [
+            ("uMsg", ctypes.c_ulong),
+            ("wParamL", ctypes.c_ushort),
+            ("wParamH", ctypes.c_ushort),
+        ]
+
+    class INPUTUNION(ctypes.Union):
+        _fields_ = [
+            ("mi", MOUSEINPUT),
+            ("ki", KEYBDINPUT),
+            ("hi", HARDWAREINPUT),
+        ]
+
+    class INPUT(ctypes.Structure):
+        _anonymous_ = ("union",)
+        _fields_ = [("type", ctypes.c_ulong), ("union", INPUTUNION)]
+
+    return INPUT
+
+
+class WindowsKeyboard:
+    """Inject Unicode/key events through Win32 SendInput; never uses a clipboard."""
+
+    _INPUT_KEYBOARD = 1
+    _KEYEVENTF_KEYUP = 0x0002
+    _KEYEVENTF_UNICODE = 0x0004
+    _VK_RETURN = 0x0D
+    _VK_CONTROL = 0x11
+    _VK_A = 0x41
+    _VK_S = 0x53
+
+    def __init__(self) -> None:
+        if os.name != "nt":
+            raise OSError("Keyboard injection is supported only on Windows.")
+
+        INPUT = _make_input_type()
+        self._input_type = INPUT
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._user32.SendInput.argtypes = (
+            ctypes.c_uint,
+            ctypes.POINTER(INPUT),
+            ctypes.c_int,
+        )
+        self._user32.SendInput.restype = ctypes.c_uint
+        self._user32.GetForegroundWindow.restype = ctypes.c_void_p
+        self._user32.GetWindowThreadProcessId.argtypes = (
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        )
+        self._user32.GetWindowTextW.argtypes = (
+            ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int,
+        )
+        self._user32.GetWindowTextW.restype = ctypes.c_int
+
+    def _send(self, virtual_key: int, scan_code: int, flags: int) -> None:
+        event = self._input_type()
+        event.type = self._INPUT_KEYBOARD
+        event.ki.wVk = virtual_key
+        event.ki.wScan = scan_code
+        event.ki.dwFlags = flags
+        sent = self._user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(event))
+        if sent != 1:
+            error = ctypes.get_last_error()
+            raise TypingError(
+                f"Windows rejected a keyboard event (SendInput error {error}). "
+                "Check that VS Code is not running elevated."
+            )
+
+    def is_target_active(self, destination: Path) -> bool:
+        hwnd = self._user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        process_id = ctypes.c_ulong()
+        self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
+        if not process_id.value:
+            return False
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = (
+            ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong,
+        )
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.QueryFullProcessImageNameW.argtypes = (
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        )
+        kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        kernel32.CloseHandle.restype = ctypes.c_int
+        process = kernel32.OpenProcess(0x1000, False, process_id.value)
+        if not process:
+            return False
+        try:
+            buffer = ctypes.create_unicode_buffer(32768)
+            length = ctypes.c_ulong(len(buffer))
+            if not kernel32.QueryFullProcessImageNameW(
+                process, 0, buffer, ctypes.byref(length)
+            ):
+                return False
+            image_name = Path(buffer.value).name.casefold()
+            if image_name not in {"code.exe", "code - insiders.exe"}:
+                return False
+            title_buffer = ctypes.create_unicode_buffer(1024)
+            self._user32.GetWindowTextW(hwnd, title_buffer, len(title_buffer))
+            return destination.name.casefold() in title_buffer.value.casefold()
+        finally:
+            kernel32.CloseHandle(process)
+
+    def _key(self, virtual_key: int, pressed: bool) -> None:
+        self._send(virtual_key, 0, 0 if pressed else self._KEYEVENTF_KEYUP)
+
+    def _press_key(self, virtual_key: int) -> None:
+        self._key(virtual_key, True)
+        try:
+            self._key(virtual_key, False)
+        except TypingError:
+            try:
+                self._key(virtual_key, False)
+            except TypingError:
+                logger.exception("Could not release virtual key 0x%02X", virtual_key)
+            raise
+
+    def _send_unicode_character(self, codepoint: int) -> None:
+        self._send(0, codepoint, self._KEYEVENTF_UNICODE)
+        try:
+            self._send(
+                0, codepoint, self._KEYEVENTF_UNICODE | self._KEYEVENTF_KEYUP
+            )
+        except TypingError:
+            try:
+                self._send(
+                    0, codepoint, self._KEYEVENTF_UNICODE | self._KEYEVENTF_KEYUP
+                )
+            except TypingError:
+                logger.exception("Could not release Unicode key event 0x%04X", codepoint)
+            raise
+
+    def type_character(self, character: str) -> None:
+        if character == "\n":
+            self._press_key(self._VK_RETURN)
+        else:
+            # Unicode text input preserves literal tabs regardless of editor indentation settings.
+            codepoint = ord(character)
+            if codepoint <= 0xFFFF:
+                self._send_unicode_character(codepoint)
+            else:
+                value = codepoint - 0x10000
+                for surrogate in (0xD800 + (value >> 10), 0xDC00 + (value & 0x3FF)):
+                    self._send_unicode_character(surrogate)
+
+    def press_shortcut(self, shortcut: str) -> None:
+        keys = {
+            "A": self._VK_A,
+            "S": self._VK_S,
+        }
+        try:
+            key = keys[shortcut]
+        except KeyError as exc:
+            raise ValueError(f"Unsupported shortcut: {shortcut}") from exc
+        self._key(self._VK_CONTROL, True)
+        try:
+            self._press_key(key)
+        finally:
+            self._key(self._VK_CONTROL, False)
+
+
+class TypingEngine:
+    """Types source text in a background thread, with cooperative controls."""
+
+    def __init__(
+        self,
+        keyboard: KeyboardBackend,
+        wpm: int = 60,
+        mode: TypingMode = TypingMode.BALANCED,
+        progress: Callable[[TypingProgress], None] | None = None,
+    ) -> None:
+        if wpm < 1:
+            raise ValueError("WPM must be positive.")
+        self.keyboard = keyboard
+        self.wpm = wpm
+        self.mode = mode
+        self.progress = progress
+        self._stop = threading.Event()
+        self._resume = threading.Event()
+        self._resume.set()
+
+    def pause(self) -> None:
+        self._resume.clear()
+
+    def resume(self) -> None:
+        self._resume.set()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._resume.set()
+
+    def _check_active(self, destination: Path) -> None:
+        if self._stop.is_set():
+            raise TypingError("Typing stopped by the user.")
+        if not self.keyboard.is_target_active(destination):
+            raise FocusLostError(
+                f"Typing stopped because VS Code lost focus or "
+                f"{destination.name} is no longer the active editor."
+            )
+
+    def _wait(self, seconds: float, destination: Path) -> None:
+        deadline = time.monotonic() + seconds
+        while True:
+            if self._stop.is_set():
+                raise TypingError("Typing stopped by the user.")
+            if not self._resume.wait(0.05):
+                continue
+            if not self.keyboard.is_target_active(destination):
+                pause_deadline = time.monotonic() + 0.15
+                while (
+                    self._resume.is_set()
+                    and not self._stop.is_set()
+                    and time.monotonic() < pause_deadline
+                ):
+                    self._stop.wait(0.01)
+                if self._stop.is_set():
+                    raise TypingError("Typing stopped by the user.")
+                if not self._resume.is_set():
+                    continue
+            self._check_active(destination)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._stop.wait(min(remaining, 0.02))
+
+    def _delay(self, character: str) -> float:
+        if self.mode is TypingMode.INSTANT:
+            return 0
+        base = 12 / self.wpm
+        if self.mode is TypingMode.REALISTIC:
+            factor = random.uniform(0.65, 1.65)
+            if character in ".!?;:":
+                factor += random.uniform(0.8, 2.0)
+            elif character in ",)]}":
+                factor += random.uniform(0.2, 0.8)
+            return base * factor
+        factor = random.uniform(0.25, 0.7)
+        if character in ".!?":
+            factor += 0.15
+        return base * factor
+
+    def type_text(
+        self,
+        text: str,
+        destination: Path,
+        replace_existing: bool = True,
+    ) -> TypingResult:
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        started = time.monotonic()
+        total = len(normalized)
+        typed = 0
+        self._check_active(destination)
+        if replace_existing:
+            self.keyboard.press_shortcut("A")
+            self._check_active(destination)
+
+        for character in normalized:
+            self._wait(self._delay(character), destination)
+            self._check_active(destination)
+            self.keyboard.type_character(character)
+            typed += 1
+            if self.progress is not None:
+                self.progress(
+                    TypingProgress(typed, total, character, time.monotonic() - started)
+                )
+
+        elapsed = time.monotonic() - started
+        logger.info("Typed %d characters into %s in %.1f seconds", typed, destination, elapsed)
+        return TypingResult(typed, total, elapsed)

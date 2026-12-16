@@ -1,0 +1,13 @@
+﻿.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.tox/
+.DS_Store
+*.py[cod]
+logs/*
+!logs/.gitkeep
+database/*.sqlite3
+config/settings.json
+config/typing_workspaces/

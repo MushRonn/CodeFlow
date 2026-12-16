@@ -1,0 +1,184 @@
+"""Headless Qt tests for selection logic and the scan worker.
+
+These run with the offscreen platform plugin. They verify widget logic only;
+they do not replace manual testing on a real Windows desktop.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from dataclasses import replace
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from core.scanner import scan_project  # noqa: E402
+from core.hotkeys import GlobalHotkeys  # noqa: E402
+from core.settings import Settings  # noqa: E402
+from database.sessions import SessionStore  # noqa: E402
+from tests.test_scanner import make_sample_project  # noqa: E402
+from ui.main_window import MainWindow  # noqa: E402
+from ui.project_explorer import COL_NAME, ProjectTree  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def window(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(Settings, "save", lambda self, path=None: None)
+    win = MainWindow(Settings(), SessionStore(tmp_path / "sessions.sqlite3"), enable_hotkeys=False)
+    yield win
+    win.close()
+
+
+def find_item(tree: ProjectTree, name: str):
+    stack = [tree.invisibleRootItem()]
+    while stack:
+        node = stack.pop()
+        for i in range(node.childCount()):
+            child = node.child(i)
+            if child.text(COL_NAME) == name:
+                return child
+            stack.append(child)
+    raise AssertionError(name)
+
+
+def test_tree_selection_and_tristate(app, tmp_path):
+    src = make_sample_project(tmp_path / "p")
+    result = scan_project(src)
+    tree = ProjectTree()
+    tree.populate(result, 30)
+
+    selected = {e.relative_path.as_posix() for e in tree.selected_entries()}
+    assert "assets/logo.png" not in selected          # binary is never selectable
+    assert {"main.py", "src/app.py", "setup/setup.bat"} <= selected
+    assert len(selected) == 7
+
+    # Folder containing only a binary file has no checkbox.
+    assets = find_item(tree, "assets")
+    assert not (assets.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+
+    # Unchecking one file makes its folder partially checked.
+    find_item(tree, "app.py").setCheckState(COL_NAME, Qt.CheckState.Unchecked)
+    src_folder = find_item(tree, "src")
+    assert src_folder.checkState(COL_NAME) == Qt.CheckState.PartiallyChecked
+    assert "src/app.py" not in {e.relative_path.as_posix() for e in tree.selected_entries()}
+
+    # Unchecking a folder unchecks everything beneath it.
+    src_folder.setCheckState(COL_NAME, Qt.CheckState.Unchecked)
+    assert not any(e.relative_path.parts[0] == "src" for e in tree.selected_entries())
+
+    # Checking it again selects all children.
+    src_folder.setCheckState(COL_NAME, Qt.CheckState.Checked)
+    assert sum(1 for e in tree.selected_entries() if e.relative_path.parts[0] == "src") == 3
+
+    tree.set_all_checked(False)
+    assert tree.selected_entries() == []
+    tree.set_all_checked(True)
+    assert len(tree.selected_entries()) == 7
+
+
+def test_tree_emits_selection_changed(app, tmp_path):
+    src = make_sample_project(tmp_path / "p")
+    tree = ProjectTree()
+    tree.populate(scan_project(src), 30)
+    hits: list[int] = []
+    tree.selection_changed.connect(lambda: hits.append(1))
+    find_item(tree, "main.py").setCheckState(COL_NAME, Qt.CheckState.Unchecked)
+    assert hits
+
+
+def test_background_scan_populates_window(app, window, tmp_path):
+    src = make_sample_project(tmp_path / "p")
+    window.explorer.set_paths(str(src), str(tmp_path / "d"))
+    window._start_scan(str(src))
+    deadline = time.time() + 10
+    while window._thread is not None and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    assert window._thread is None
+    assert window._result is not None
+    assert len(window.explorer.tree.selected_entries()) == 7
+    assert window.dashboard._cards["discovered"]._value.text() == "7"
+    assert window.dashboard._cards["assets"]._value.text() == "1"
+    assert window.explorer.prepare_button.isEnabled()
+
+
+def test_wpm_change_updates_estimates(app, tmp_path):
+    src = make_sample_project(tmp_path / "p")
+    tree = ProjectTree()
+    tree.populate(scan_project(src), 10)
+    item = find_item(tree, "utils.py")
+    slow = item.text(5)
+    tree.set_wpm(150)
+    assert item.text(5) != slow
+
+
+def test_saving_settings_preserves_current_project_paths(window):
+    window.explorer.set_paths("current-source", "current-destination")
+    window.explorer.assets_check.setChecked(True)
+    window._on_settings_saved(
+        replace(
+            window.settings,
+            source_dir="stale-source",
+            destination_dir="stale-destination",
+            copy_assets=False,
+            estimate_wpm=80,
+        )
+    )
+
+    assert window.settings.source_dir == "current-source"
+    assert window.settings.destination_dir == "current-destination"
+    assert window.settings.copy_assets
+    assert window.settings.estimate_wpm == 80
+
+
+def test_f10_shows_hides_and_pauses_active_session(window):
+    class Worker:
+        def __init__(self):
+            self.pauses = 0
+            self.resumes = 0
+
+        def pause(self):
+            self.pauses += 1
+
+        def resume(self):
+            self.resumes += 1
+
+        def stop(self):
+            pass
+
+    worker = Worker()
+    window._typing_worker = worker
+    window.queue_tab.set_running(True)
+
+    window._on_hotkey("F10")
+
+    assert window.isVisible()
+    assert worker.pauses == 1
+    assert window.queue_tab.is_paused
+
+    window._on_hotkey("F10")
+
+    assert not window.isVisible()
+    assert worker.pauses == 1
+
+    window._on_hotkey("F10")
+    window._toggle_pause()
+
+    assert not window.isVisible()
+    assert worker.resumes == 1
+    assert not window.queue_tab.is_paused
+
+
+def test_f10_is_reserved_as_the_global_visibility_hotkey():
+    assert GlobalHotkeys._HOTKEYS[4][0] == "F10"

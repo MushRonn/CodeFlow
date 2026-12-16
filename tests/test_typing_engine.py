@@ -1,0 +1,205 @@
+from __future__ import annotations
+
+import ctypes
+import os
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from core.typing_engine import (
+    FocusLostError,
+    TypingEngine,
+    TypingError,
+    TypingMode,
+    WindowsKeyboard,
+    _make_input_type,
+)
+
+
+class FakeKeyboard:
+    def __init__(self) -> None:
+        self.active = True
+        self.characters: list[str] = []
+        self.shortcuts: list[str] = []
+
+    def is_target_active(self, destination: Path) -> bool:
+        return self.active
+
+    def type_character(self, character: str) -> None:
+        self.characters.append(character)
+
+    def press_shortcut(self, shortcut: str) -> None:
+        self.shortcuts.append(shortcut)
+
+
+def test_instant_mode_emits_keyboard_characters_and_progress(tmp_path):
+    keyboard = FakeKeyboard()
+    progress = []
+    engine = TypingEngine(keyboard, mode=TypingMode.INSTANT, progress=progress.append)
+    target = tmp_path / "main.py"
+
+    result = engine.type_text("a\tb\r\né😀", target)
+
+    assert keyboard.characters == ["a", "\t", "b", "\n", "é", "😀"]
+    assert keyboard.shortcuts == ["A"]
+    assert (result.typed, result.total) == (6, 6)
+    assert [item.typed for item in progress] == [1, 2, 3, 4, 5, 6]
+
+
+def test_focus_loss_stops_before_sending_more_input(tmp_path):
+    keyboard = FakeKeyboard()
+    engine = TypingEngine(keyboard, mode=TypingMode.INSTANT)
+    target = tmp_path / "main.py"
+
+    def lose_focus(progress):
+        keyboard.active = False
+
+    engine.progress = lose_focus
+    with pytest.raises(FocusLostError, match="lost focus"):
+        engine.type_text("ab", target)
+    assert keyboard.characters == ["a"]
+
+
+def test_pause_resume_and_stop_are_cooperative(tmp_path):
+    keyboard = FakeKeyboard()
+    engine = TypingEngine(keyboard, mode=TypingMode.INSTANT)
+    engine.pause()
+    outcome: list[BaseException] = []
+
+    def run():
+        try:
+            engine.type_text("x", tmp_path / "main.py")
+        except BaseException as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    time.sleep(0.1)
+    assert thread.is_alive()
+    engine.resume()
+    thread.join(timeout=2)
+    assert not thread.is_alive()
+    assert keyboard.characters == ["x"]
+    assert outcome == []
+
+    stopped = TypingEngine(FakeKeyboard(), mode=TypingMode.INSTANT)
+    stopped.pause()
+    stopped.stop()
+    with pytest.raises(TypingError, match="stopped"):
+        stopped.type_text("x", tmp_path / "main.py")
+
+
+def test_pause_allows_focus_to_leave_until_resume(tmp_path):
+    keyboard = FakeKeyboard()
+    engine = TypingEngine(keyboard, mode=TypingMode.INSTANT)
+    engine.pause()
+    outcome: list[BaseException] = []
+
+    def run():
+        try:
+            engine.type_text("x", tmp_path / "main.py")
+        except BaseException as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    time.sleep(0.05)
+    keyboard.active = False
+    time.sleep(0.1)
+    assert thread.is_alive()
+    assert outcome == []
+
+    keyboard.active = True
+    engine.resume()
+    thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert keyboard.characters == ["x"]
+    assert outcome == []
+
+
+def test_resume_with_focus_outside_vscode_still_stops(tmp_path):
+    keyboard = FakeKeyboard()
+    engine = TypingEngine(keyboard, mode=TypingMode.INSTANT)
+    engine.pause()
+    outcome: list[BaseException] = []
+
+    def run():
+        try:
+            engine.type_text("x", tmp_path / "main.py")
+        except BaseException as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    time.sleep(0.05)
+    keyboard.active = False
+    engine.resume()
+    thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert keyboard.characters == []
+    assert len(outcome) == 1
+    assert isinstance(outcome[0], FocusLostError)
+
+
+def test_focus_change_before_pause_click_does_not_fail_session(tmp_path):
+    keyboard = FakeKeyboard()
+    engine = TypingEngine(keyboard, mode=TypingMode.INSTANT)
+    outcome: list[BaseException] = []
+
+    def pause_after_focus_change(progress):
+        if progress.typed == 1:
+            keyboard.active = False
+            threading.Timer(0.03, engine.pause).start()
+
+    engine.progress = pause_after_focus_change
+
+    def run():
+        try:
+            engine.type_text("ab", tmp_path / "main.py")
+        except BaseException as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    time.sleep(0.1)
+    assert thread.is_alive()
+    assert keyboard.characters == ["a"]
+
+    keyboard.active = True
+    engine.resume()
+    thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert keyboard.characters == ["a", "b"]
+    assert outcome == []
+
+
+def test_typing_rejects_nonpositive_speed():
+    with pytest.raises(ValueError, match="positive"):
+        TypingEngine(FakeKeyboard(), wpm=0)
+
+
+def test_keyboard_injection_errors_are_not_suppressed(tmp_path):
+    class BrokenKeyboard(FakeKeyboard):
+        def type_character(self, character: str) -> None:
+            raise OSError("SendInput denied")
+
+    engine = TypingEngine(BrokenKeyboard(), mode=TypingMode.INSTANT)
+    with pytest.raises(OSError, match="SendInput denied"):
+        engine.type_text("x", tmp_path / "main.py")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 INPUT structure")
+def test_sendinput_structure_matches_windows_abi():
+    expected_size = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+    assert ctypes.sizeof(_make_input_type()) == expected_size
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows foreground API")
+def test_windows_foreground_guard_rejects_unrelated_editor():
+    keyboard = WindowsKeyboard()
+    assert not keyboard.is_target_active(Path("__codeflow_no_target__.py"))

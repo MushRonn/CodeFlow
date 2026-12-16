@@ -1,0 +1,65 @@
+# Manual Windows testing
+
+Run these checks on Windows 10 with VS Code installed. Record the result and
+CodeFlow/VS Code versions. Automated tests cannot verify real desktop focus,
+Win32 input injection, global hotkey delivery, or Windows restart behavior.
+
+## Install and scanner
+
+| # | Test | Expected |
+|---|------|----------|
+| 1 | Run `setup.bat` from a clean checkout | `.venv` is created and dependencies install; failures are reported. |
+| 2 | Run `start.bat` | CodeFlow opens without a console traceback. |
+| 3 | Scan a small project with LF and CRLF files | Explorer reports each file; source line endings remain unchanged. |
+| 4 | Scan a project with 5,000+ files | UI remains responsive and scan progress updates. |
+| 5 | Select files, prepare into a separate destination | Folders/empty files are created; source hashes and bytes remain unchanged. |
+| 6 | Choose same/overlapping source and destination folders | An error is shown before any destination changes. |
+| 7 | Prepare with a conflicting file | Skip/Overwrite prompt appears; Skip preserves the destination and Overwrite is explicit. |
+| 8 | Prepare with binary assets enabled | Assets are copied at the same relative paths; existing files follow the selected policy. |
+| 9 | Prepare into a read-only or denied destination | A clear permission error is reported; CodeFlow remains open. |
+
+## Typing and VS Code
+
+| # | Test | Expected |
+|---|------|----------|
+| 10 | Start typing with VS Code missing or the executable path invalid | Clear error; no keyboard input is sent. |
+| 11 | Start typing a file with VS Code open | CodeFlow confirms the destination path, then opens that queued file in a new VS Code window. |
+| 12 | At the per-file prompt, select Stop | No source text is typed; file is marked interrupted. |
+| 13 | Confirm a file, then keep focus outside its VS Code editor | Typing waits; it does not type into CodeFlow or another application. |
+| 14 | Confirm, then allow the new VS Code destination editor to become foreground | Characters appear one at a time; the clipboard is not changed by CodeFlow. |
+| 15 | Type nested Python/PHP/JavaScript, spaces, tabs, comments, blank lines, and consecutive newlines | Saved text matches source characters and indentation exactly; LF and CRLF are preserved. |
+| 16 | Switch focus to Notepad during typing | Typing stops before additional characters are sent and reports focus loss. |
+| 17 | Select Realistic, Balanced, and Instant modes at different WPM values | Realistic has the longest pauses, Balanced shorter pauses, Instant no intentional delays. |
+| 18 | Press F8 during a long file, then press F8 again | Typing pauses and resumes; progress remains accurate. |
+| 19 | Press Esc during a long file | Typing stops promptly; file is marked interrupted and can be retried from the beginning. |
+| 20 | Compare saved output with source | Decoded text, indentation, and uniform LF/CRLF line endings match exactly. |
+| 21 | Retry a skipped/failed/interrupted file | A confirmation warns that destination contents will be replaced; retry starts at the beginning. |
+| 22 | Queue an empty file | It is created empty; it is not sent through the typing engine. |
+| 23 | Select and preview a saved HTML destination | The default browser opens the local destination file. |
+
+## Sessions, hotkeys, and AI
+
+| # | Test | Expected |
+|---|------|----------|
+| 24 | Complete multiple files and open Session History | File statuses and attempt counts are visible. |
+| 25 | Stop during typing, close CodeFlow normally, reopen, choose history | Interrupted file can be retried; completed files remain completed. |
+| 26 | Simulate an application crash while a file is in progress, then restart | SQLite recovery marks the active file interrupted and offers session history. |
+| 27 | Press F9 while CodeFlow is open but idle | The prepared queue starts; no active text editor is modified before confirmation. |
+| 28 | Check F8/Esc while typing and after the session finishes | They pause/stop during typing; after typing they are not registered by CodeFlow. |
+| 29 | Run without Ollama installed | Application remains fully usable; analysis reports that Ollama is unavailable. |
+| 30 | Run Ollama locally, refresh model list, analyze selected source | Models appear; analysis is advisory and source/destination files are not changed. |
+| 31 | Enter a non-loopback Ollama URL | CodeFlow rejects it before any source is sent. |
+| 32 | Run Python/JSON syntax checks on valid and invalid files | Python/JSON syntax errors are shown; other languages are not claimed to be statically validated. |
+| 33 | Type a very long line and a file with many lines with cursor tracking enabled | Word wrap keeps long lines readable; the active line remains visible with smooth scrolling. |
+| 34 | Disable cursor tracking in Settings and type a long/multi-line file | CodeFlow still disables text-changing editor automation; normal user scrolling/wrapping preferences are not overridden. |
+| 35 | Type files with CR-only or mixed line endings | CodeFlow refuses before sending input and explains that only uniform LF/CRLF can be reproduced exactly. |
+| 36 | Start typing and confirm the destination path | CodeFlow hides, prepares an empty target with the source EOL, opens it in VS Code, and waits until that editor is foreground. |
+| 37 | Press F10 during a session | CodeFlow appears and typing pauses; press F10 again to hide it. |
+| 38 | Click Pause while VS Code is the active editor | Typing pauses without marking the file failed when focus moves to CodeFlow. |
+| 39 | Resume from the CodeFlow button or F8 while CodeFlow is visible | CodeFlow hides and resumes only when VS Code has focus; otherwise typing reports focus loss without sending characters elsewhere. |
+| 40 | Run a representative queue for an extended session and periodically pause/resume | No UI/worker crash; progress, file status, save verification, and stop/recovery remain responsive. |
+| 41 | Queue two or more new text files in different folders and type them | After each verified save, the next destination file is created and opened automatically; all saved contents match their sources. |
+| 42 | Overwrite an existing destination whose line ending differs from the source | After the explicit overwrite and per-file confirmation, the existing target is reset before VS Code opens it; saved text and LF/CRLF match the source exactly. |
+
+If a destination mismatch or focus error occurs, stop immediately, inspect the
+destination file, and use **Retry Failed** only after confirming the path.
