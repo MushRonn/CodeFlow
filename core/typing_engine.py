@@ -151,6 +151,14 @@ class WindowsKeyboard:
         sent = self._user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(event))
         if sent != 1:
             error = ctypes.get_last_error()
+            logger.error(
+                "SendInput rejected keyboard event vk=0x%02X scan=0x%04X "
+                "flags=0x%X error=%d",
+                virtual_key,
+                scan_code,
+                flags,
+                error,
+            )
             raise TypingError(
                 f"Windows rejected a keyboard event (SendInput error {error}). "
                 "Check that VS Code is not running elevated."
@@ -162,9 +170,12 @@ class WindowsKeyboard:
         if not hwnd or not self._matches_target(hwnd, destination):
             return False
         self._target_hwnd = int(hwnd)
+        title_buffer = ctypes.create_unicode_buffer(1024)
+        self._user32.GetWindowTextW(hwnd, title_buffer, len(title_buffer))
         logger.info(
-            "Bound keyboard input to VS Code window 0x%X for %s",
+            "Identified target VS Code window 0x%X (%s) for %s",
             self._target_hwnd,
+            title_buffer.value,
             destination,
         )
         return True
@@ -183,7 +194,18 @@ class WindowsKeyboard:
                 f"VS Code lost focus before the editor could be selected for "
                 f"{destination.name}."
             )
+        logger.info("Selecting destination editor group once for %s", destination)
         self.press_shortcut("EDITOR")
+        time.sleep(0.1)
+        if not self.is_target_active(destination):
+            raise FocusLostError(
+                f"VS Code lost focus while selecting the editor for "
+                f"{destination.name}."
+            )
+        logger.info(
+            "Destination editor group selected for %s; target VS Code window verified",
+            destination,
+        )
 
     def _matches_target(self, hwnd: int, destination: Path) -> bool:
         process_id = ctypes.c_ulong()
@@ -308,19 +330,24 @@ class TypingEngine:
         self._resume.set()
 
     def pause(self) -> None:
+        logger.info("Typing pause requested")
         self._resume.clear()
 
     def resume(self) -> None:
+        logger.info("Typing resume requested")
         self._resume.set()
 
     def stop(self) -> None:
+        logger.warning("Typing stop requested")
         self._stop.set()
         self._resume.set()
 
     def _check_active(self, destination: Path) -> None:
         if self._stop.is_set():
+            logger.warning("Typing stopped by user before next character")
             raise TypingError("Typing stopped by the user.")
         if not self.keyboard.is_target_active(destination):
+            logger.error("Target VS Code window lost focus: %s", destination)
             raise FocusLostError(
                 f"Typing stopped because VS Code lost focus or "
                 f"{destination.name} is no longer the active editor."
@@ -380,41 +407,87 @@ class TypingEngine:
         if resume_from < 0 or resume_from > total:
             raise ValueError("Resume position is outside the source text.")
         typed = resume_from
-        self._check_active(destination)
-        self.keyboard.focus_editor(destination)
-        self._check_active(destination)
-        if replace_existing:
-            self.keyboard.press_shortcut("A")
-            self._check_active(destination)
-        elif resume_from:
-            self.keyboard.press_shortcut("END")
-            self._check_active(destination)
-
-        for character in normalized[resume_from:]:
-            self._wait(self._delay(character), destination)
+        prefix = normalized[:resume_from]
+        line = prefix.count("\n") + 1
+        last_newline = prefix.rfind("\n")
+        column = resume_from - last_newline
+        logger.info(
+            "Typing started for %s: %d characters, resume position %d, mode %s",
+            destination,
+            total,
+            resume_from,
+            self.mode.value,
+        )
+        try:
             self._check_active(destination)
             self.keyboard.focus_editor(destination)
             self._check_active(destination)
-            self.keyboard.type_character(character)
-            typed += 1
-            if self.progress is not None:
-                self.progress(
-                    TypingProgress(typed, total, character, time.monotonic() - started)
-                )
-            if (
-                self.checkpoint is not None
-                and typed % self.checkpoint_interval == 0
-                and typed < total
-            ):
+            if replace_existing:
+                logger.info("Selecting existing destination contents for replacement")
+                self.keyboard.press_shortcut("A")
                 self._check_active(destination)
-                self.checkpoint(TypingCheckpoint(typed, total, normalized[:typed]))
+            elif resume_from:
+                logger.info("Moving editor caret to verified checkpoint at EOF")
+                self.keyboard.press_shortcut("END")
+                self._check_active(destination)
+
+            for character in normalized[resume_from:]:
+                self._wait(self._delay(character), destination)
+                self._check_active(destination)
+                self.keyboard.type_character(character)
+                typed += 1
+                logger.info(
+                    "Keyboard API accepted character %d/%d at line %d, column %d "
+                    "for %s; document insertion awaits verification",
+                    typed,
+                    total,
+                    line,
+                    column,
+                    destination,
+                )
+                if self.progress is not None:
+                    self.progress(
+                        TypingProgress(
+                            typed, total, character, time.monotonic() - started
+                        )
+                    )
+                if (
+                    self.checkpoint is not None
+                    and typed % self.checkpoint_interval == 0
+                    and typed < total
+                ):
+                    self._check_active(destination)
+                    logger.info(
+                        "Typing checkpoint requested at character %d/%d for %s",
+                        typed,
+                        total,
+                        destination,
+                    )
+                    self.checkpoint(
+                        TypingCheckpoint(typed, total, normalized[:typed])
+                    )
+                if character == "\n":
+                    line += 1
+                    column = 1
+                else:
+                    column += 1
+        except Exception:
+            logger.exception(
+                "Typing loop terminated for %s after keyboard API accepted "
+                "character %d/%d",
+                destination,
+                typed,
+                total,
+            )
+            raise
 
         elapsed = time.monotonic() - started
         logger.info(
-            "Typed through character %d of %d into %s in %.1f seconds",
+            "Typing loop completed for %s: keyboard API accepted %d/%d "
+            "characters in %.1f seconds; saved-document verification still required",
+            destination,
             typed,
             total,
-            destination,
             elapsed,
         )
         return TypingResult(typed, total, elapsed)

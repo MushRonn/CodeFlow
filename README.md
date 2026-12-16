@@ -67,7 +67,7 @@ The database is `database\codeflow.sqlite3`; settings are stored in
   configurable WPM and Realistic/Balanced/Instant modes, pause/resume/stop,
   per-character foreground checks, and live queue progress. Input is bound to
   the VS Code window opened for the destination, and the editor group is
-  refocused before each source character.
+  selected once before character input begins.
 - VS Code file opening, explicit per-file destination confirmation,
   temporary session-only editor settings, auto-save, and exact post-save text
   verification for LF and CRLF files.

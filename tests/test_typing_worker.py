@@ -237,6 +237,70 @@ def test_worker_detects_silently_dropped_keyboard_input_at_checkpoint(
     assert "First difference at character 140" in record.error
 
 
+def test_worker_repeats_exact_python_diagnostic_ten_times(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
+    )
+    source_text = (
+        "# Building a Travel Weather Planner\n"
+        "\n"
+        "def get_weather(city):\n"
+        "    print(f\"Checking weather for {city}\")\n"
+        "    return \"Sunny\"\n"
+    )
+    source_bytes = source_text.replace("\n", "\r\n").encode("utf-8")
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    for index in range(10):
+        source_file = source_root / f"diagnostic_{index}.py"
+        source_file.write_bytes(source_bytes)
+
+    entries = scan_project(source_root).entries
+    items = [
+        QueueItem(entry, destination_root / entry.relative_path)
+        for entry in entries
+    ]
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    session_id = store.create_session(source_root, destination_root, items)
+    keyboard = FakeKeyboard()
+    worker = TypingWorker(
+        items,
+        Settings(typing_mode=TypingMode.INSTANT.value),
+        session_id,
+        store,
+        source_root,
+        destination_root,
+        keyboard,
+    )
+
+    def open_destination(destination, cancelled=None, workspace_file=None):
+        keyboard.destination = destination
+        settings = json.loads(workspace_file.read_text(encoding="utf-8"))["settings"]
+        keyboard.line_ending = settings["files.eol"]
+        return destination.resolve()
+
+    worker.vscode.open_destination = open_destination
+    worker.vscode.wait_for_active = lambda destination, timeout, cancelled=None: None
+    worker.destination_requested.connect(
+        lambda path: worker.answer_destination("type")
+    )
+    finished = []
+    worker.finished.connect(
+        lambda success, message: finished.append((success, message))
+    )
+
+    worker.run()
+
+    assert finished == [(True, "completed")]
+    assert len(keyboard.characters) == len(source_text) * 10
+    assert all(
+        (destination_root / item.entry.relative_path).read_bytes() == source_bytes
+        for item in items
+    )
+
+
 def test_worker_marks_missing_focus_as_failed_without_continuing(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
@@ -502,6 +566,10 @@ def test_worker_resets_overwritten_destination_for_source_line_endings(
             "}\n",
         ),
         ("long.txt", "x" * 12569),
+        ("ten.txt", "0123456789"),
+        ("hundred.txt", "a" * 100),
+        ("thousand.txt", "0123456789" * 100),
+        ("punctuation.txt", "!?@#$%^&*()[]{}<>/\\|:;,.\"'`~ café"),
         ("newlines.txt", "first\n\n\n\n\nlast\n\n"),
         ("tabs.js", "function f() {\n\tif (true) {\n        return '\\t';\n\t}\n}\n"),
         ("comments.html", "<!-- heading -->\n\n<div>\n  <!-- body -->\n\n  <span>text</span>\n</div>\n"),

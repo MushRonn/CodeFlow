@@ -266,6 +266,7 @@ class VSCodeController:
         workspace_file: Path | None = None,
     ) -> Path:
         target = destination.resolve()
+        logger.info("Opening destination file in VS Code: %s", target)
         target.parent.mkdir(parents=True, exist_ok=True)
         executable = find_vscode_executable(self.executable)
         try:
@@ -274,6 +275,7 @@ class VSCodeController:
                 command.append(str(workspace_file))
             command.extend(["--goto", f"{target}:1:1"])
             subprocess.Popen(command, close_fds=True)
+            logger.info("VS Code launch request submitted for %s", target)
         except OSError as exc:
             raise VSCodeError(f"Could not open VS Code: {exc}") from exc
 
@@ -291,9 +293,8 @@ class VSCodeController:
             if cancelled is not None and cancelled():
                 raise VSCodeError("Typing stopped by the user.")
             if self.keyboard.bind_target(destination):
-                self.keyboard.focus_editor(destination)
-                if self.keyboard.is_target_active(destination):
-                    return
+                logger.info("Target VS Code window is ready for %s", destination)
+                return
             time.sleep(0.1)
         raise VSCodeError(
             f"VS Code did not become the foreground editor for {destination.name}. "
@@ -307,12 +308,11 @@ class VSCodeController:
         timeout: float = 10.0,
         cancelled: Callable[[], bool] | None = None,
     ) -> None:
-        if not self.keyboard.is_target_active(destination):
-            raise VSCodeError("VS Code lost focus before the destination could be saved.")
-        self.keyboard.focus_editor(destination)
+        logger.info("Save started for destination %s", destination)
         if not self.keyboard.is_target_active(destination):
             raise VSCodeError("VS Code lost focus before the destination could be saved.")
         self.keyboard.press_shortcut("S")
+        logger.info("Save shortcut submitted for %s; waiting for saved content", destination)
         deadline = time.monotonic() + timeout
         last_error: OSError | None = None
         last_mismatch = ""
@@ -322,7 +322,12 @@ class VSCodeController:
             try:
                 actual = destination.read_bytes().decode("utf-8-sig")
                 if actual == expected_text:
-                    logger.info("Verified saved destination %s", destination)
+                    logger.info(
+                        "Save and exact content verification completed for %s "
+                        "(%d characters)",
+                        destination,
+                        len(actual),
+                    )
                     return
                 if not last_mismatch:
                     last_mismatch = describe_text_mismatch(expected_text, actual)
@@ -332,6 +337,12 @@ class VSCodeController:
                 last_mismatch = f"saved file is not valid UTF-8 ({exc})"
             time.sleep(0.1)
         detail = f" ({last_error})" if last_error else ""
+        logger.error(
+            "Save verification failed for %s after %.1f seconds: %s",
+            destination,
+            timeout,
+            last_mismatch or last_error or "destination contents differ",
+        )
         raise VSCodeError(
             f"Saved contents do not match the source for {destination}{detail}. "
             f"{last_mismatch} "

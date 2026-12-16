@@ -372,6 +372,11 @@ class TypingWorker(QObject):
                     self._cancelled.is_set,
                     workspace_file=self.vscode.typing_workspace,
                 )
+                logger.info(
+                    "Destination editor opened for %s (resolved target %s)",
+                    record.relative_path,
+                    opened_target,
+                )
                 self.vscode.wait_for_active(
                     destination, 300, self._cancelled.is_set
                 )
@@ -393,6 +398,12 @@ class TypingWorker(QObject):
                         f"{item.entry.relative_path}"
                     )
                 item.status = FileStatus.IN_PROGRESS
+                logger.info(
+                    "Starting keyboard input for %s at character %d/%d",
+                    record.relative_path,
+                    resume_from,
+                    len(normalized_source),
+                )
                 self.session_store.update_file(
                     self.session_id, record.relative_path, FileStatus.IN_PROGRESS,
                     typed_chars=resume_from,
@@ -402,6 +413,12 @@ class TypingWorker(QObject):
                 def save_checkpoint(checkpoint: TypingCheckpoint) -> None:
                     checkpoint_text = self._checkpoint_text(
                         checkpoint.text, line_ending
+                    )
+                    logger.info(
+                        "Saving and verifying checkpoint for %s at character %d/%d",
+                        record.relative_path,
+                        checkpoint.typed,
+                        checkpoint.total,
                     )
                     self.vscode.save_and_verify(
                         destination,

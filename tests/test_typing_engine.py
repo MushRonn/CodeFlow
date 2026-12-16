@@ -50,7 +50,7 @@ def test_instant_mode_emits_keyboard_characters_and_progress(tmp_path):
     result = engine.type_text("a\tb\r\né😀", target)
 
     assert keyboard.characters == ["a", "\t", "b", "\n", "é", "😀"]
-    assert keyboard.editor_focuses == 7
+    assert keyboard.editor_focuses == 1
     assert keyboard.shortcuts == ["A"]
     assert (result.typed, result.total) == (6, 6)
     assert [item.typed for item in progress] == [1, 2, 3, 4, 5, 6]
@@ -242,6 +242,29 @@ def test_typing_has_no_fixed_45_minute_deadline(tmp_path, monkeypatch):
 
     assert keyboard.characters == list("long")
     assert result.elapsed_seconds > 45 * 60
+
+
+def test_editor_group_is_focused_once_not_between_characters(tmp_path):
+    keyboard = FakeKeyboard()
+    engine = TypingEngine(keyboard, mode=TypingMode.INSTANT)
+
+    engine.type_text("abcdefghij", tmp_path / "main.py")
+
+    assert keyboard.editor_focuses == 1
+    assert keyboard.characters == list("abcdefghij")
+
+
+def test_character_submission_logs_index_line_and_column(tmp_path, caplog):
+    keyboard = FakeKeyboard()
+    engine = TypingEngine(keyboard, mode=TypingMode.INSTANT)
+
+    with caplog.at_level("INFO", logger="core.typing_engine"):
+        engine.type_text("a\nb", tmp_path / "main.py")
+
+    assert "character 1/3 at line 1, column 1" in caplog.text
+    assert "character 2/3 at line 1, column 2" in caplog.text
+    assert "character 3/3 at line 2, column 1" in caplog.text
+    assert "document insertion awaits verification" in caplog.text
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Win32 INPUT structure")
