@@ -16,10 +16,12 @@ from PySide6.QtCore import QObject, Signal, Slot
 from ai.ollama import OllamaClient, OllamaError, syntax_errors
 from core.file_manager import (
     DestinationError,
+    PrepareReport,
+    prepare_destination,
     safe_destination_path,
     validate_directories,
 )
-from core.models import ConflictPolicy, FileStatus, QueueItem
+from core.models import ConflictPolicy, FileStatus, QueueItem, ScanEntry
 from core.scanner import detect_line_ending, scan_project
 from core.settings import Settings
 from core.typing_engine import (
@@ -54,6 +56,15 @@ class ScanWorker(QObject):
 
     def cancel(self) -> None:
         self._cancelled = True
+
+    @staticmethod
+    def _matches_existing_destination(destination: Path, expected_text: str) -> bool:
+        if not destination.is_file() or destination.is_symlink():
+            return False
+        try:
+            return destination.read_bytes().decode("utf-8-sig") == expected_text
+        except (OSError, UnicodeError):
+            return False
 
     @Slot()
     def run(self) -> None:
@@ -251,7 +262,14 @@ class TypingWorker(QObject):
                 f"Cannot resume {item.entry.relative_path}: "
                 "the saved destination checkpoint is missing or unsafe."
             )
-        actual = destination.read_bytes().decode("utf-8-sig")
+        try:
+            actual = destination.read_bytes().decode("utf-8-sig")
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(
+                f"Cannot resume {item.entry.relative_path}: the saved destination "
+                f"could not be read as UTF-8 ({exc}). "
+                "Choose Restart From Beginning to replace it."
+            ) from exc
         expected = self._checkpoint_text(
             normalized[:checkpoint_chars], line_ending
         )
@@ -270,6 +288,15 @@ class TypingWorker(QObject):
             checkpoint_chars,
             len(normalized),
         )
+
+    @staticmethod
+    def _matches_existing_destination(destination: Path, expected_text: str) -> bool:
+        if not destination.is_file() or destination.is_symlink():
+            return False
+        try:
+            return destination.read_bytes().decode("utf-8-sig") == expected_text
+        except (OSError, UnicodeError):
+            return False
 
     @Slot()
     def run(self) -> None:
@@ -318,11 +345,7 @@ class TypingWorker(QObject):
                 expected_text = self._checkpoint_text(
                     normalized_source, line_ending
                 )
-                if (
-                    destination.is_file()
-                    and not destination.is_symlink()
-                    and destination.read_bytes().decode("utf-8-sig") == expected_text
-                ):
+                if self._matches_existing_destination(destination, expected_text):
                     self.session_store.update_file(
                         self.session_id,
                         record.relative_path,
@@ -627,6 +650,15 @@ class AnalysisWorker(QObject):
         self.ollama_url = ollama_url
         self.model = model
 
+    @staticmethod
+    def _matches_existing_destination(destination: Path, expected_text: str) -> bool:
+        if not destination.is_file() or destination.is_symlink():
+            return False
+        try:
+            return destination.read_bytes().decode("utf-8-sig") == expected_text
+        except (OSError, UnicodeError):
+            return False
+
     @Slot()
     def run(self) -> None:
         try:
@@ -644,3 +676,55 @@ class AnalysisWorker(QObject):
         self.completed.emit(
             analysis + "\n\nAI analysis is advisory only. CodeFlow never modifies source files."
         )
+
+
+class PrepareWorker(QObject):
+    """Prepare destination folders/assets and snapshot the session off the UI thread."""
+
+    completed = Signal(object, object, object, str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        queue: list[QueueItem],
+        source_root: Path,
+        destination_root: Path,
+        assets: list[ScanEntry],
+        copy_assets: bool,
+        asset_policy: ConflictPolicy,
+        session_store: SessionStore,
+    ) -> None:
+        super().__init__()
+        self.queue = queue
+        self.source_root = Path(source_root)
+        self.destination_root = Path(destination_root)
+        self.assets = assets
+        self.copy_assets = copy_assets
+        self.asset_policy = asset_policy
+        self.session_store = session_store
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            report: PrepareReport = prepare_destination(
+                self.queue,
+                self.destination_root,
+                assets=self.assets,
+                copy_assets=self.copy_assets,
+                asset_policy=self.asset_policy,
+            )
+        except (OSError, DestinationError) as exc:
+            logger.exception("Could not prepare destination %s", self.destination_root)
+            self.failed.emit(str(exc))
+            return
+
+        session_id: str | None = None
+        session_error = ""
+        try:
+            session_id = self.session_store.create_session(
+                self.source_root, self.destination_root, self.queue
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.exception("Could not save prepared session")
+            session_error = str(exc)
+        self.completed.emit(self.queue, report, session_id, session_error)

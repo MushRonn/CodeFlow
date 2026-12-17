@@ -722,3 +722,94 @@ def test_worker_reproduces_source_text_exactly(
     assert finished == [(True, "completed")]
     assert item.status is FileStatus.COMPLETED
     assert item.destination.read_bytes() == source_file.read_bytes()
+
+
+def test_worker_overwrites_non_utf8_existing_destination_without_crashing(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
+    )
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    source_file = source_root / "main.py"
+    source_file.write_text("print('clean')\n", encoding="utf-8", newline="")
+    entry = scan_project(source_root).entries[0]
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    destination = destination_root / entry.relative_path
+    destination.write_bytes(b"\xff\xfe\x80\x81invalid-utf8")
+    item = QueueItem(
+        entry,
+        destination,
+        conflict=True,
+        conflict_action=ConflictPolicy.OVERWRITE,
+    )
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    session_id = store.create_session(source_root, destination_root, [item])
+    keyboard = FakeKeyboard()
+    worker = TypingWorker(
+        [item],
+        Settings(typing_mode=TypingMode.INSTANT.value),
+        session_id,
+        store,
+        source_root,
+        destination_root,
+        keyboard,
+    )
+
+    def open_destination(path, cancelled=None, workspace_file=None):
+        keyboard.destination = path
+        keyboard.line_ending = "\n"
+        return path.resolve()
+
+    worker.vscode.open_destination = open_destination
+    worker.vscode.wait_for_active = lambda path, timeout, cancelled=None: None
+    worker.destination_requested.connect(lambda path: worker.answer_destination("type"))
+    finished = []
+    worker.finished.connect(lambda success, message: finished.append((success, message)))
+
+    worker.run()
+
+    assert finished == [(True, "completed")]
+    assert destination.read_text(encoding="utf-8") == "print('clean')\n"
+
+
+def test_worker_reports_clear_error_when_resuming_corrupt_non_utf8_checkpoint(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
+    )
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    source_file = source_root / "main.py"
+    source_file.write_text("x" * 150, encoding="utf-8")
+    entry = scan_project(source_root).entries[0]
+    destination_root = tmp_path / "destination"
+    destination_root.mkdir()
+    destination = destination_root / entry.relative_path
+    destination.write_bytes(b"\xff\xfe\x80\x81")
+    item = QueueItem(entry, destination)
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    session_id = store.create_session(source_root, destination_root, [item])
+    store.update_file(session_id, "main.py", FileStatus.FAILED, typed_chars=50)
+    store.retry_file(session_id, "main.py", resume_checkpoint=True)
+    worker = TypingWorker(
+        [item],
+        Settings(typing_mode=TypingMode.INSTANT.value),
+        session_id,
+        store,
+        source_root,
+        destination_root,
+        FakeKeyboard(),
+    )
+    worker.destination_requested.connect(lambda path: worker.answer_destination("type"))
+    finished = []
+    worker.finished.connect(lambda success, message: finished.append((success, message)))
+
+    worker.run()
+
+    assert finished[0][0] is False
+    assert "UTF-8" in finished[0][1]
+    assert "Restart From Beginning" in finished[0][1]

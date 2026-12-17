@@ -486,3 +486,59 @@ def test_sendinput_structure_matches_windows_abi():
 def test_windows_foreground_guard_rejects_unrelated_editor():
     keyboard = WindowsKeyboard()
     assert not keyboard.is_target_active(Path("__codeflow_no_target__.py"))
+
+
+def test_end_shortcut_uses_extended_key_flag():
+    class FakeUser32:
+        def __init__(self):
+            self.events = []
+
+        def GetForegroundWindow(self):
+            return 123
+
+        def SendInput(self, count, events, size):
+            self.events = [
+                (event.ki.wVk, event.ki.dwFlags) for event in events
+            ]
+            return count
+
+    keyboard = WindowsKeyboard.__new__(WindowsKeyboard)
+    keyboard._input_type = _make_input_type()
+    keyboard._user32 = FakeUser32()
+    keyboard._target_hwnd = 123
+
+    keyboard.press_shortcut("END")
+
+    assert keyboard._user32.events == [
+        (keyboard._VK_CONTROL, 0),
+        (0x23, keyboard._KEYEVENTF_EXTENDEDKEY),
+        (0x23, keyboard._KEYEVENTF_EXTENDEDKEY | keyboard._KEYEVENTF_KEYUP),
+        (keyboard._VK_CONTROL, keyboard._KEYEVENTF_KEYUP),
+    ]
+
+
+def test_wait_preserves_resume_grace_when_paused_and_resumed_during_delay(tmp_path):
+    class DelayedFocusKeyboard(FakeKeyboard):
+        def __init__(self):
+            super().__init__()
+            self.checks = 0
+
+        def is_target_active(self, destination: Path) -> bool:
+            if not self.active:
+                self.checks += 1
+                if self.checks >= 3:
+                    self.active = True
+            return self.active
+
+    keyboard = DelayedFocusKeyboard()
+    engine = TypingEngine(keyboard, wpm=60, mode=TypingMode.BALANCED)
+    engine.pause()
+    keyboard.active = False
+
+    def resume_soon():
+        time.sleep(0.05)
+        engine.resume()
+
+    threading.Thread(target=resume_soon, daemon=True).start()
+    engine._wait(0.01, tmp_path / "main.py")
+    assert keyboard.active is True

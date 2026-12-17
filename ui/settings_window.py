@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
@@ -20,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.scanner import normalize_dir_names, normalize_extensions
-from ai.ollama import OllamaClient
+from ai.ollama import DEFAULT_OLLAMA_URL, OllamaClient, _local_base_url
 from core.settings import MAX_WPM, MIN_WPM, Settings
 
 
@@ -124,6 +125,16 @@ class SettingsTab(QWidget):
     def _save(self) -> None:
         extensions = sorted(normalize_extensions(_split(self.extensions_edit.toPlainText())))
         excluded = sorted(normalize_dir_names(_split(self.excluded_edit.toPlainText())))
+        raw_ollama_url = self.ollama_url_edit.text().strip()
+        if not raw_ollama_url and not self.ollama_enabled.isChecked():
+            ollama_url = DEFAULT_OLLAMA_URL
+        else:
+            try:
+                ollama_url = _local_base_url(raw_ollama_url)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Invalid Ollama URL", str(exc))
+                self.ollama_url_edit.setFocus()
+                return
         updated = replace(
             self._settings,
             extensions=extensions,
@@ -133,10 +144,11 @@ class SettingsTab(QWidget):
             follow_typing_cursor=self.follow_cursor_check.isChecked(),
             code_executable=self.code_executable_edit.text().strip(),
             use_ollama=self.ollama_enabled.isChecked(),
-            ollama_url=self.ollama_url_edit.text().strip(),
+            ollama_url=ollama_url,
             ollama_model=self.ollama_model_combo.currentText().strip(),
         )
         self._settings = updated
+        self.ollama_url_edit.setText(ollama_url)
         self.settings_saved.emit(updated)
 
     def _reset(self) -> None:

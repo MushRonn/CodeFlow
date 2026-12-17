@@ -87,4 +87,32 @@ def test_invalid_analysis_response_is_explicit(monkeypatch):
 def test_syntax_validation_reports_python_and_json_errors():
     assert syntax_errors("valid.py", "print('ok')") == []
     assert "invalid syntax" in syntax_errors("broken.py", "def (")[0]
-    assert syntax_errors("bad.json", "{") 
+    assert syntax_errors("bad.json", "{")
+
+
+def test_local_base_url_rejects_invalid_port():
+    with pytest.raises(ValueError):
+        OllamaClient("http://127.0.0.1:notaport")
+
+
+def test_ollama_bypasses_environment_proxies(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+
+    class FakeOpener:
+        def __init__(self):
+            self.handlers = []
+
+        def open(self, request, timeout=None):
+            return FakeResponse({"models": [{"name": "local-test"}]})
+
+    captured_handlers = []
+
+    def fake_build_opener(*handlers):
+        captured_handlers.extend(handlers)
+        return FakeOpener()
+
+    monkeypatch.setattr("ai.ollama.urllib.request.build_opener", fake_build_opener)
+    status = OllamaClient().status()
+    assert status.running and status.models == ("local-test",)
+    assert any(getattr(h, "proxies", None) == {} for h in captured_handlers)

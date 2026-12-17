@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.formatting import format_duration, format_size
-from core.models import FileKind, QueueItem
+from core.models import FileKind, FileStatus, QueueItem
 from core.scanner import estimate_typing_seconds
 
 HEADERS = ["#", "File", "Size", "Est. typing time", "Existing file", "Status"]
@@ -145,7 +145,9 @@ class QueueTab(QWidget):
         self.progress.setValue(0)
         row = self._row_by_path.get(relative_path)
         if row is not None:
-            self.table.item(row, 5).setText("in_progress")
+            cell = self.table.item(row, 5)
+            if cell is not None:
+                cell.setText(FileStatus.IN_PROGRESS.value)
 
     def set_progress(self, progress) -> None:
         if progress.total:
@@ -163,7 +165,9 @@ class QueueTab(QWidget):
     def update_item_status(self, relative_path: str, status: str) -> None:
         row = self._row_by_path.get(relative_path)
         if row is not None:
-            self.table.item(row, 5).setText(status)
+            cell = self.table.item(row, 5)
+            if cell is not None:
+                cell.setText(status)
         self._update_controls()
 
     def selected_row(self) -> int:
@@ -171,13 +175,13 @@ class QueueTab(QWidget):
 
     def _has_pending(self) -> bool:
         return any(
-            item.entry.kind is FileKind.TEXT and item.status.value == "pending"
+            item.entry.kind is FileKind.TEXT and item.status is FileStatus.PENDING
             for item in self._queue
         )
 
     def _has_retryable(self) -> bool:
         return any(
-            item.status.value in {"failed", "interrupted", "skipped"}
+            item.status in {FileStatus.FAILED, FileStatus.INTERRUPTED, FileStatus.SKIPPED}
             for item in self._queue
         )
 
@@ -187,6 +191,7 @@ class QueueTab(QWidget):
         self.pause_button.setText("Resume" if self._paused else "Pause")
         self.stop_button.setEnabled(self._running)
         self.retry_button.setEnabled(not self._running and self._has_retryable())
+        self.history_button.setEnabled(not self._running)
         row = self.table.currentRow()
         selected = 0 <= row < len(self._queue)
         self.analyze_button.setEnabled(selected and not self._analysis_busy)

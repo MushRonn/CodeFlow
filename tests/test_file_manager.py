@@ -251,3 +251,28 @@ def test_queue_rejects_destination_hardlinked_to_source(tmp_path):
     with pytest.raises(DestinationError, match="same file"):
         build_queue(scan_project(source).selectable, destination)
     assert source_file.read_text(encoding="utf-8") == "source"
+
+
+def test_prepare_rejects_symlink_destination_on_empty_overwrite(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "empty.py").write_bytes(b"")
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    target = destination / "empty.py"
+    target.write_text("existing", encoding="utf-8")
+
+    item = build_queue(scan_project(source).selectable, destination)[0]
+    apply_conflict_policy([item], ConflictPolicy.OVERWRITE)
+
+    original_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path,
+        "is_symlink",
+        lambda self: True if self == target else original_is_symlink(self),
+    )
+
+    report = prepare_destination([item], destination)
+    assert item.status is FileStatus.FAILED
+    assert any("symbolic link" in err for err in report.errors)
+    assert target.read_text(encoding="utf-8") == "existing"

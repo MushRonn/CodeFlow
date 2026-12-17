@@ -4,6 +4,7 @@ import json
 import logging
 import socket
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -214,3 +215,61 @@ def test_controller_verifies_crlf_editor_from_normalized_source(
         controller.restore_typing_session()
         stream.close()
         connection.close()
+
+
+def test_bridge_wait_for_editor_requests_open_when_previous_file_is_active(tmp_path):
+    first_file = tmp_path / "allowlist.php"
+    second_file = tmp_path / "dashboard.php"
+    bridge = VSCodeEditorBridge()
+    connection, stream = connect_fake_extension(bridge)
+    active_path = [first_file.resolve()]
+    open_requests: list[str] = []
+
+    def serve_multi_file():
+        while True:
+            line = stream.readline()
+            if not line:
+                return
+            request = json.loads(line.decode("utf-8"))
+            if request.get("type") == "shutdown":
+                stream.write(
+                    (
+                        json.dumps({"type": "shutdownAck", "token": request["token"]})
+                        + "\n"
+                    ).encode("utf-8")
+                )
+                stream.flush()
+                return
+            if request.get("method") == "open":
+                open_requests.append(request["path"])
+                active_path[0] = Path(request["path"]).resolve()
+                payload = {"id": request["id"], "token": request["token"], "ok": True}
+            else:
+                payload = {
+                    "id": request["id"],
+                    "token": request["token"],
+                    "path": str(active_path[0]),
+                    "text": "",
+                    "cursorOffset": 0,
+                }
+            stream.write((json.dumps(payload) + "\n").encode("utf-8"))
+            stream.flush()
+
+    server = threading.Thread(target=serve_multi_file, daemon=True)
+    server.start()
+
+    try:
+        state = bridge.wait_for_editor(second_file, timeout=2.0)
+        assert Path(state.path).resolve() == second_file.resolve()
+        assert open_requests == [str(second_file.resolve())]
+    finally:
+        bridge.close()
+        stream.close()
+        connection.close()
+
+
+def test_bridge_read_json_line_reads_buffered_line_with_zero_timeout():
+    buf = bytearray(b'{"type": "ready"}\n')
+    message = VSCodeEditorBridge._read_json_line(None, buf, timeout=0)  # type: ignore[arg-type]
+    assert message == {"type": "ready"}
+    assert buf == bytearray()

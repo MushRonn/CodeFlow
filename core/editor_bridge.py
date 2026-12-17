@@ -39,10 +39,11 @@ class VSCodeEditorBridge:
         self._listener.settimeout(0.2)
         self.port = self._listener.getsockname()[1]
         self._connection: socket.socket | None = None
+        self._reader_buffer = bytearray()
+        self._conn_lock = threading.Lock()
         self._connection_ready = threading.Event()
         self._closed = threading.Event()
         self._request_lock = threading.Lock()
-        self._reader_buffer = bytearray()
         self._thread = threading.Thread(
             target=self._accept_connections,
             name="codeflow-vscode-bridge",
@@ -57,9 +58,11 @@ class VSCodeEditorBridge:
 
     def close(self) -> None:
         self._closed.set()
-        self._connection_ready.clear()
-        connection = self._connection
-        self._connection = None
+        with self._conn_lock:
+            self._connection_ready.clear()
+            connection = self._connection
+            self._connection = None
+            self._reader_buffer = bytearray()
         if connection is not None:
             self._stop_connection(connection)
         self._listener.close()
@@ -78,6 +81,10 @@ class VSCodeEditorBridge:
                 return
             connection.settimeout(0.5)
             try:
+                connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            try:
                 logger.info("Received VS Code editor bridge connection")
                 hello = self._read_json_line(connection, bytearray(), 3.0)
                 if (
@@ -89,15 +96,16 @@ class VSCodeEditorBridge:
                     (json.dumps({"type": "ready", "token": self._token}) + "\n")
                     .encode("utf-8")
                 )
-                if self._closed.is_set():
-                    connection.close()
-                    return
-                old_connection = self._connection
+                with self._conn_lock:
+                    if self._closed.is_set():
+                        connection.close()
+                        return
+                    old_connection = self._connection
+                    self._connection = connection
+                    self._reader_buffer = bytearray()
+                    self._connection_ready.set()
                 if old_connection is not None:
                     self._stop_connection(old_connection)
-                self._connection = connection
-                self._reader_buffer.clear()
-                self._connection_ready.set()
                 logger.info("Authenticated VS Code editor bridge connected")
             except (EditorBridgeError, OSError, ValueError):
                 logger.exception("Rejected VS Code editor bridge connection")
@@ -129,7 +137,7 @@ class VSCodeEditorBridge:
         cancelled: Callable[[], bool] | None = None,
     ) -> dict[str, object]:
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        while True:
             if cancelled is not None and cancelled():
                 raise EditorBridgeError("VS Code editor verification was cancelled.")
             newline = buffer.find(b"\n")
@@ -140,6 +148,8 @@ class VSCodeEditorBridge:
                 if not isinstance(message, dict):
                     raise EditorBridgeError("VS Code bridge sent an invalid response.")
                 return message
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for the VS Code editor bridge.")
             try:
                 chunk = connection.recv(65536)
             except socket.timeout:
@@ -149,7 +159,6 @@ class VSCodeEditorBridge:
             buffer.extend(chunk)
             if len(buffer) > 16 * 1024 * 1024:
                 raise EditorBridgeError("VS Code bridge response exceeded the size limit.")
-        raise TimeoutError("Timed out waiting for the VS Code editor bridge.")
 
     def wait_for_connection(
         self,
@@ -175,35 +184,41 @@ class VSCodeEditorBridge:
             "No keyboard input was sent."
         )
 
-    def get_state(
+    def _send_request(
         self,
-        timeout: float = 1.0,
+        method: str,
+        timeout: float,
         cancelled: Callable[[], bool] | None = None,
-    ) -> EditorState:
+        **extra: object,
+    ) -> dict[str, object]:
         with self._request_lock:
-            connection = self._connection
-            if connection is None or not self._connection_ready.is_set():
+            with self._conn_lock:
+                connection = self._connection
+                reader_buffer = self._reader_buffer
+                ready = self._connection_ready.is_set()
+            if connection is None or not ready:
                 raise EditorBridgeError("VS Code editor bridge is not connected.")
             request_id = uuid.uuid4().hex
-            request = {
+            request: dict[str, object] = {
                 "type": "request",
                 "id": request_id,
                 "token": self._token,
-                "method": "state",
+                "method": method,
+                **extra,
             }
             try:
                 connection.sendall((json.dumps(request) + "\n").encode("utf-8"))
                 deadline = time.monotonic() + timeout
                 while True:
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                    if remaining <= 0 and b"\n" not in reader_buffer:
                         raise TimeoutError(
-                            "Timed out waiting for the active VS Code editor state."
+                            f"Timed out waiting for VS Code editor {method} response."
                         )
                     response = self._read_json_line(
                         connection,
-                        self._reader_buffer,
-                        remaining,
+                        reader_buffer,
+                        max(0.0, remaining),
                         cancelled,
                     )
                     if response.get("token") != self._token:
@@ -220,24 +235,7 @@ class VSCodeEditorBridge:
                         continue
                     if response.get("error"):
                         raise EditorBridgeError(str(response["error"]))
-                    path_value = response.get("path")
-                    text_value = response.get("text")
-                    cursor_value = response.get("cursorOffset")
-                    if path_value is not None and not isinstance(path_value, str):
-                        raise EditorBridgeError(
-                            "VS Code bridge returned an invalid document path."
-                        )
-                    if not isinstance(text_value, str):
-                        raise EditorBridgeError(
-                            "VS Code bridge returned invalid document text."
-                        )
-                    if cursor_value is not None and (
-                        not isinstance(cursor_value, int) or cursor_value < 0
-                    ):
-                        raise EditorBridgeError(
-                            "VS Code bridge returned an invalid caret position."
-                        )
-                    return EditorState(path_value, text_value, cursor_value)
+                    return response
             except TimeoutError:
                 logger.warning(
                     "Timed out waiting for VS Code editor response %s; "
@@ -249,16 +247,56 @@ class VSCodeEditorBridge:
                 self._drop_connection(connection)
                 raise
 
+    def get_state(
+        self,
+        timeout: float = 1.0,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> EditorState:
+        response = self._send_request("state", timeout=timeout, cancelled=cancelled)
+        path_value = response.get("path")
+        text_value = response.get("text")
+        cursor_value = response.get("cursorOffset")
+        if path_value is not None and not isinstance(path_value, str):
+            raise EditorBridgeError(
+                "VS Code bridge returned an invalid document path."
+            )
+        if not isinstance(text_value, str):
+            raise EditorBridgeError(
+                "VS Code bridge returned invalid document text."
+            )
+        if cursor_value is not None and (
+            not isinstance(cursor_value, int) or cursor_value < 0
+        ):
+            raise EditorBridgeError(
+                "VS Code bridge returned an invalid caret position."
+            )
+        return EditorState(path_value, text_value, cursor_value)
+
+    def open_document(
+        self,
+        destination: Path,
+        timeout: float = 2.0,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        self._send_request(
+            "open",
+            timeout=timeout,
+            cancelled=cancelled,
+            path=str(destination.resolve()),
+        )
+
     def _drop_connection(self, connection: socket.socket) -> None:
-        if self._connection is connection:
+        with self._conn_lock:
+            if self._connection is not connection:
+                return
             logger.error("VS Code editor bridge connection was lost")
             self._connection = None
             self._connection_ready.clear()
-            self._reader_buffer.clear()
-            try:
-                connection.close()
-            except OSError:
-                logger.debug("VS Code bridge socket already closed")
+            self._reader_buffer = bytearray()
+        try:
+            connection.close()
+        except OSError:
+            logger.debug("VS Code bridge socket already closed")
 
     def wait_for_editor(
         self,
@@ -267,8 +305,11 @@ class VSCodeEditorBridge:
         cancelled: Callable[[], bool] | None = None,
     ) -> EditorState:
         expected_path = os.path.normcase(str(destination.resolve()))
-        deadline = time.monotonic() + timeout
+        started = time.monotonic()
+        deadline = started + timeout
         last_state: EditorState | None = None
+        last_open_attempt = 0.0
+        last_open_conn: socket.socket | None = None
         while time.monotonic() < deadline:
             if cancelled is not None and cancelled():
                 raise EditorBridgeError("VS Code editor verification was cancelled.")
@@ -292,6 +333,29 @@ class VSCodeEditorBridge:
                     len(state.text),
                 )
                 return state
+            now = time.monotonic()
+            with self._conn_lock:
+                current_conn = self._connection
+            if (
+                current_conn is not None
+                and now - started >= 0.3
+                and (current_conn is not last_open_conn or now - last_open_attempt >= 1.5)
+                and deadline - now > 0.1
+            ):
+                last_open_conn = current_conn
+                last_open_attempt = now
+                try:
+                    self.open_document(
+                        destination,
+                        timeout=min(1.5, deadline - now),
+                        cancelled=cancelled,
+                    )
+                except (EditorBridgeError, OSError, TimeoutError) as exc:
+                    logger.debug(
+                        "Direct VS Code open fallback for %s did not complete: %s",
+                        destination,
+                        exc,
+                    )
             time.sleep(0.05)
         active_path = last_state.path if last_state is not None else "no active text editor"
         raise EditorBridgeError(

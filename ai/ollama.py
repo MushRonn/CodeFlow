@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+_STDLIB_URLOPEN = urllib.request.urlopen
 
 
 class OllamaError(RuntimeError):
@@ -35,7 +36,16 @@ def _local_base_url(base_url: str) -> str:
         raise ValueError("Ollama must use a local HTTP address.")
     if parsed.username or parsed.password:
         raise ValueError("Credentials are not supported in the Ollama URL.")
+    _ = parsed.port  # raises ValueError if port is invalid
     return base_url.rstrip("/")
+
+
+def _open_local(request: urllib.request.Request, timeout: float):
+    # Preserve monkeypatched urlopen in unit tests; bypass proxies otherwise.
+    if urllib.request.urlopen is not _STDLIB_URLOPEN:
+        return urllib.request.urlopen(request, timeout=timeout)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(request, timeout=timeout)
 
 
 class OllamaClient:
@@ -47,7 +57,7 @@ class OllamaClient:
         installed = shutil.which("ollama") is not None
         try:
             request = urllib.request.Request(f"{self.base_url}/api/tags")
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with _open_local(request, timeout=self.timeout) as response:
                 body = json.loads(response.read().decode("utf-8"))
             if not isinstance(body, dict):
                 return OllamaStatus(
@@ -87,7 +97,7 @@ class OllamaClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=max(self.timeout, 60)) as response:
+            with _open_local(request, timeout=max(self.timeout, 60)) as response:
                 result = json.loads(response.read().decode("utf-8"))
             if not isinstance(result, dict):
                 raise OllamaError("Ollama returned an invalid analysis response.")

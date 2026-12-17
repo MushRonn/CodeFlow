@@ -81,11 +81,41 @@ def _atomic_write_json(path: Path, document: dict[str, object]) -> None:
             temporary.unlink()
 
 
+MAX_RETAINED_WORKSPACES = 10
+
+
+def _remove_tree(path: Path | None) -> None:
+    if path is not None and path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _prune_old_workspace_artifacts(
+    active_stems: set[str],
+    just_recovered: set[Path],
+) -> None:
+    if not TYPING_WORKSPACE_ROOT.exists():
+        return
+    # Prune older clean workspace descriptors and bridge logs, retaining the latest ones for diagnostics.
+    clean_workspaces: list[Path] = []
+    for path in TYPING_WORKSPACE_ROOT.glob("codeflow-typing-*.code-workspace"):
+        if path in just_recovered or path.stem in active_stems:
+            continue
+        if path.with_suffix(".owner.json").exists():
+            continue
+        clean_workspaces.append(path)
+    clean_workspaces.sort(key=lambda item: item.stat().st_mtime, reverse=True)
+    for stale in clean_workspaces[MAX_RETAINED_WORKSPACES:]:
+        stale.with_suffix(".bridge.log").unlink(missing_ok=True)
+        stale.unlink(missing_ok=True)
+
+
 def recover_typing_workspaces() -> int:
     """Clear session-only editor overrides left by an interrupted CodeFlow run."""
     if not TYPING_WORKSPACE_ROOT.exists():
         return 0
     recovered = 0
+    active_stems: set[str] = set()
+    just_recovered: set[Path] = set()
     for path in sorted(TYPING_WORKSPACE_ROOT.glob("codeflow-typing-*.code-workspace")):
         owner_path = path.with_suffix(".owner.json")
         if owner_path.exists():
@@ -96,25 +126,64 @@ def recover_typing_workspaces() -> int:
                     f"Could not inspect VS Code workspace owner {owner_path}: {exc}"
                 ) from exc
             process_id = owner.get("pid") if isinstance(owner, dict) else None
-            if not isinstance(process_id, int) or process_id < 1:
+            vscode_process_id = (
+                owner.get("vscode_pid") if isinstance(owner, dict) else None
+            )
+            if (
+                (process_id is not None and (
+                    not isinstance(process_id, int) or process_id < 1
+                ))
+                or (vscode_process_id is not None and (
+                    not isinstance(vscode_process_id, int) or vscode_process_id < 1
+                ))
+                or (process_id is None and vscode_process_id is None)
+            ):
                 raise VSCodeError(f"Invalid VS Code workspace owner file: {owner_path}")
-            if _process_is_running(process_id):
+            if process_id is not None and is_process_running(process_id):
+                active_stems.add(path.stem)
                 continue
+            vscode_is_running = (
+                vscode_process_id is not None
+                and is_process_running(vscode_process_id)
+            )
+        else:
+            vscode_is_running = False
         try:
             document = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise VSCodeError(f"Could not recover VS Code workspace {path}: {exc}") from exc
         if not isinstance(document, dict) or not isinstance(document.get("folders"), list):
             raise VSCodeError(f"Could not recover invalid VS Code workspace {path}.")
-        document["settings"] = {}
-        _atomic_write_json(path, document)
-        if owner_path.exists():
-            owner_path.unlink()
-        recovered += 1
+        had_overrides = bool(document.get("settings")) or owner_path.exists()
+        if document.get("settings"):
+            document["settings"] = {}
+            _atomic_write_json(path, document)
+        if vscode_is_running:
+            _atomic_write_json(owner_path, {"vscode_pid": vscode_process_id})
+            active_stems.add(path.stem)
+        else:
+            if owner_path.exists():
+                owner_path.unlink()
+            _remove_tree(path.with_suffix(".user-data"))
+            _remove_tree(path.with_suffix(".extensions"))
+        if had_overrides:
+            just_recovered.add(path)
+            recovered += 1
+    _prune_old_workspace_artifacts(active_stems, just_recovered)
     return recovered
 
 
-def _process_is_running(process_id: int) -> bool:
+def is_process_running(process_id: int) -> bool:
+    if process_id < 1:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(process_id, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.argtypes = (
         ctypes.c_ulong,
@@ -122,13 +191,26 @@ def _process_is_running(process_id: int) -> bool:
         ctypes.c_ulong,
     )
     kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.GetExitCodeProcess.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_ulong),
+    )
+    kernel32.GetExitCodeProcess.restype = ctypes.c_int
     kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
     kernel32.CloseHandle.restype = ctypes.c_int
     handle = kernel32.OpenProcess(0x1000, False, process_id)
     if not handle:
-        return False
-    kernel32.CloseHandle(handle)
-    return True
+        return ctypes.get_last_error() == 5
+    try:
+        exit_code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return False
+        return exit_code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+_process_is_running = is_process_running
 
 
 def find_vscode_executable(configured: str = "") -> Path:
@@ -186,6 +268,7 @@ class VSCodeController:
         self._typing_user_data_dir: Path | None = None
         self._typing_extensions_dir: Path | None = None
         self._typing_window_opened = False
+        self._typing_vscode_pid: int | None = None
 
     @property
     def typing_workspace(self) -> Path | None:
@@ -213,6 +296,7 @@ class VSCodeController:
         self._typing_user_data_dir = typing_user_data_dir
         self._typing_extensions_dir = typing_extensions_dir
         self._typing_window_opened = False
+        self._typing_vscode_pid = None
         self._bridge_log.unlink(missing_ok=True)
         self._destination_root = destination_root.resolve()
         self._editor_bridge = VSCodeEditorBridge()
@@ -240,19 +324,26 @@ class VSCodeController:
             _atomic_write_json(self._typing_owner, {"pid": os.getpid()})
             self._write_typing_workspace()
         except Exception:
-            self._editor_bridge.close()
-            self._editor_bridge = None
-            self._typing_owner.unlink(missing_ok=True)
-            profile_settings_path.unlink(missing_ok=True)
-            self._typing_workspace = None
-            self._typing_owner = None
-            self._typing_settings = {}
-            self._bridge_log = None
-            self._typing_user_data_dir = None
-            self._typing_extensions_dir = None
-            self._typing_window_opened = False
+            if self._editor_bridge is not None:
+                self._editor_bridge.close()
+                self._editor_bridge = None
+            if self._typing_owner is not None:
+                self._typing_owner.unlink(missing_ok=True)
+            _remove_tree(typing_user_data_dir)
+            _remove_tree(typing_extensions_dir)
+            self._reset_session_state()
             raise
         return workspace_path
+
+    def _reset_session_state(self) -> None:
+        self._typing_workspace = None
+        self._typing_owner = None
+        self._typing_settings = {}
+        self._bridge_log = None
+        self._typing_user_data_dir = None
+        self._typing_extensions_dir = None
+        self._typing_window_opened = False
+        self._typing_vscode_pid = None
 
     def configure_typing_file(self, line_ending: str) -> None:
         if self._typing_workspace is None:
@@ -293,19 +384,25 @@ class VSCodeController:
                 )
             document["settings"] = {}
             _atomic_write_json(self._typing_workspace, document)
-            if self._typing_owner is not None and self._typing_owner.exists():
-                self._typing_owner.unlink()
             logger.info("Restored VS Code editor settings for %s", self._typing_workspace)
         finally:
             if self._editor_bridge is not None:
                 self._editor_bridge.close()
                 self._editor_bridge = None
-            self._typing_workspace = None
-            self._typing_owner = None
-            self._typing_settings = {}
-            self._typing_user_data_dir = None
-            self._typing_extensions_dir = None
-            self._typing_window_opened = False
+            if self._typing_owner is not None and self._typing_owner.exists():
+                if (
+                    self._typing_vscode_pid is not None
+                    and is_process_running(self._typing_vscode_pid)
+                ):
+                    _atomic_write_json(
+                        self._typing_owner,
+                        {"vscode_pid": self._typing_vscode_pid},
+                    )
+                else:
+                    self._typing_owner.unlink(missing_ok=True)
+                    _remove_tree(self._typing_user_data_dir)
+                    _remove_tree(self._typing_extensions_dir)
+            self._reset_session_state()
 
     def open_destination(
         self,
@@ -394,6 +491,12 @@ class VSCodeController:
                 raise VSCodeError(detail) from exc
             self._typing_window_opened = True
         self.wait_for_active(target, self.activation_timeout, cancelled)
+        get_target_process_id = getattr(
+            self.keyboard, "get_target_process_id", None
+        )
+        self._typing_vscode_pid = (
+            get_target_process_id() if callable(get_target_process_id) else None
+        )
         return target
 
     def verify_editor_document(

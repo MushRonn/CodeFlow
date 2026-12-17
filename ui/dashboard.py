@@ -92,10 +92,20 @@ class DashboardTab(QWidget):
             for key in ("discovered", "empty", "assets", "unsupported", "excluded"):
                 c[key].set_value("-")
         else:
-            c["discovered"].set_value(str(len(result.selectable)))
-            c["empty"].set_value(str(len(result.of_kind(FileKind.EMPTY))))
-            c["assets"].set_value(str(len(result.of_kind(FileKind.BINARY))))
-            c["unsupported"].set_value(str(len(result.of_kind(FileKind.UNSUPPORTED))))
+            discovered = empty = assets = unsupported = 0
+            for entry in result.entries:
+                if entry.is_selectable:
+                    discovered += 1
+                if entry.kind is FileKind.EMPTY:
+                    empty += 1
+                elif entry.kind is FileKind.BINARY:
+                    assets += 1
+                elif entry.kind is FileKind.UNSUPPORTED:
+                    unsupported += 1
+            c["discovered"].set_value(str(discovered))
+            c["empty"].set_value(str(empty))
+            c["assets"].set_value(str(assets))
+            c["unsupported"].set_value(str(unsupported))
             c["excluded"].set_value(str(len(result.excluded_dirs)))
 
         chars = sum(e.char_count for e in selected)
@@ -103,15 +113,19 @@ class DashboardTab(QWidget):
         c["chars"].set_value(f"{chars:,}")
         c["estimate"].set_value(format_duration(estimate_typing_seconds(chars, wpm)) if chars else "-")
 
-        def count(state: FileStatus) -> str:
-            return str(sum(1 for i in queue if i.status is state)) if queue else "-"
-
-        c["completed"].set_value(count(FileStatus.COMPLETED))
-        c["pending"].set_value(count(FileStatus.PENDING))
-        c["in_progress"].set_value(count(FileStatus.IN_PROGRESS))
-        c["failed"].set_value(count(FileStatus.FAILED))
-        c["interrupted"].set_value(count(FileStatus.INTERRUPTED))
-        c["skipped"].set_value(count(FileStatus.SKIPPED))
+        if not queue:
+            for key in ("completed", "pending", "in_progress", "failed", "interrupted", "skipped"):
+                c[key].set_value("-")
+        else:
+            counts = {state: 0 for state in FileStatus}
+            for item in queue:
+                counts[item.status] += 1
+            c["completed"].set_value(str(counts[FileStatus.COMPLETED]))
+            c["pending"].set_value(str(counts[FileStatus.PENDING]))
+            c["in_progress"].set_value(str(counts[FileStatus.IN_PROGRESS]))
+            c["failed"].set_value(str(counts[FileStatus.FAILED]))
+            c["interrupted"].set_value(str(counts[FileStatus.INTERRUPTED]))
+            c["skipped"].set_value(str(counts[FileStatus.SKIPPED]))
 
         self._status.setText(f"Status: {status}")
         self._source.setText(f"Source: {source or '-'}")

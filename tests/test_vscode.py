@@ -7,9 +7,11 @@ from pathlib import Path
 import pytest
 
 from core.vscode import (
+    MAX_RETAINED_WORKSPACES,
     VSCodeController,
     VSCodeError,
     find_vscode_executable,
+    is_process_running,
     recover_typing_workspaces,
 )
 
@@ -390,3 +392,111 @@ def test_document_verification_keeps_lf_for_live_editor_text(
     assert verified == [
         (tmp_path / "destination" / "main.py", "first\nsecond")
     ]
+
+
+def test_recover_workspaces_removes_abandoned_profiles_and_prunes_old_files(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "workspaces"
+    root.mkdir()
+    monkeypatch.setattr("core.vscode.TYPING_WORKSPACE_ROOT", root)
+
+    # Create more clean old workspaces than MAX_RETAINED_WORKSPACES.
+    for index in range(MAX_RETAINED_WORKSPACES + 3):
+        ws = root / f"codeflow-typing-old-{index:02d}.code-workspace"
+        ws.write_text(
+            json.dumps({"folders": [{"path": str(tmp_path)}], "settings": {}}),
+            encoding="utf-8",
+        )
+        ws.with_suffix(".bridge.log").write_text("log\n", encoding="utf-8")
+        os.utime(ws, (1000 + index, 1000 + index))
+
+    abandoned = root / "codeflow-typing-abandoned.code-workspace"
+    abandoned.write_text(
+        json.dumps({"folders": [{"path": str(tmp_path)}], "settings": {"a": 1}}),
+        encoding="utf-8",
+    )
+    abandoned.with_suffix(".owner.json").write_text(
+        json.dumps({"pid": 2147483647}), encoding="utf-8"
+    )
+    abandoned.with_suffix(".user-data").mkdir()
+    abandoned.with_suffix(".extensions").mkdir()
+
+    assert recover_typing_workspaces() == 1
+    assert not abandoned.with_suffix(".user-data").exists()
+    assert not abandoned.with_suffix(".extensions").exists()
+    assert not (root / "codeflow-typing-old-00.code-workspace").exists()
+    assert not (root / "codeflow-typing-old-00.bridge.log").exists()
+    assert (
+        root / f"codeflow-typing-old-{MAX_RETAINED_WORKSPACES + 2:02d}.code-workspace"
+    ).exists()
+
+
+def test_restore_retains_profile_while_vscode_process_is_running(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "workspaces"
+    monkeypatch.setattr("core.vscode.TYPING_WORKSPACE_ROOT", root)
+    monkeypatch.setattr(
+        "core.vscode.is_process_running", lambda process_id: process_id == 4242
+    )
+    controller = VSCodeController(FakeKeyboard())
+    workspace = controller.begin_typing_session(
+        tmp_path / "destination", "live-vscode-session", False
+    )
+    controller._typing_vscode_pid = 4242
+
+    controller.restore_typing_session()
+
+    assert json.loads(
+        workspace.with_suffix(".owner.json").read_text(encoding="utf-8")
+    ) == {"vscode_pid": 4242}
+    assert workspace.with_suffix(".user-data").is_dir()
+    assert workspace.with_suffix(".extensions").is_dir()
+    assert json.loads(workspace.read_text(encoding="utf-8"))["settings"] == {}
+
+
+def test_recovery_keeps_live_vscode_profile_and_clears_session_settings(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "workspaces"
+    root.mkdir()
+    monkeypatch.setattr("core.vscode.TYPING_WORKSPACE_ROOT", root)
+    monkeypatch.setattr(
+        "core.vscode.is_process_running", lambda process_id: process_id == 4242
+    )
+    workspace = root / "codeflow-typing-live.code-workspace"
+    workspace.write_text(
+        json.dumps(
+            {
+                "folders": [{"path": str(tmp_path)}],
+                "settings": {"editor.autoIndent": "none"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    workspace.with_suffix(".owner.json").write_text(
+        json.dumps({"vscode_pid": 4242}), encoding="utf-8"
+    )
+    workspace.with_suffix(".user-data").mkdir()
+    workspace.with_suffix(".extensions").mkdir()
+
+    assert recover_typing_workspaces() == 1
+
+    assert json.loads(workspace.read_text(encoding="utf-8"))["settings"] == {}
+    assert json.loads(
+        workspace.with_suffix(".owner.json").read_text(encoding="utf-8")
+    ) == {"vscode_pid": 4242}
+    assert workspace.with_suffix(".user-data").is_dir()
+    assert workspace.with_suffix(".extensions").is_dir()
+
+
+def test_is_process_running_distinguishes_live_and_exited_process():
+    import subprocess
+    import sys
+
+    assert is_process_running(os.getpid())
+    assert not is_process_running(0)
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait(timeout=10)
+    assert not is_process_running(proc.pid)

@@ -110,6 +110,7 @@ class WindowsKeyboard:
     """Inject Unicode/key events through Win32 SendInput; never uses a clipboard."""
 
     _INPUT_KEYBOARD = 1
+    _KEYEVENTF_EXTENDEDKEY = 0x0001
     _KEYEVENTF_KEYUP = 0x0002
     _KEYEVENTF_UNICODE = 0x0004
     _VK_RETURN = 0x0D
@@ -140,7 +141,24 @@ class WindowsKeyboard:
             ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int,
         )
         self._user32.GetWindowTextW.restype = ctypes.c_int
+        self._kernel32 = self._init_kernel32()
         self._target_hwnd: int | None = None
+
+    @staticmethod
+    def _init_kernel32():
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = (
+            ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong,
+        )
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.QueryFullProcessImageNameW.argtypes = (
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        )
+        kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        kernel32.CloseHandle.restype = ctypes.c_int
+        return kernel32
 
     def _send(self, virtual_key: int, scan_code: int, flags: int) -> None:
         self._send_events([(virtual_key, scan_code, flags)])
@@ -241,6 +259,16 @@ class WindowsKeyboard:
             return False
         return self._matches_target(hwnd, destination)
 
+    def get_target_process_id(self) -> int | None:
+        if self._target_hwnd is None:
+            return None
+        process_id = ctypes.c_ulong()
+        if not self._user32.GetWindowThreadProcessId(
+            self._target_hwnd, ctypes.byref(process_id)
+        ):
+            return None
+        return int(process_id.value) if process_id.value else None
+
     def focus_editor(self, destination: Path) -> None:
         if not self.is_target_active(destination):
             raise FocusLostError(
@@ -265,28 +293,27 @@ class WindowsKeyboard:
         self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
         if not process_id.value:
             return False
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.argtypes = (
-            ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong,
-        )
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        kernel32.QueryFullProcessImageNameW.argtypes = (
-            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p,
-            ctypes.POINTER(ctypes.c_ulong),
-        )
-        kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
-        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
-        kernel32.CloseHandle.restype = ctypes.c_int
+        kernel32 = getattr(self, "_kernel32", None)
+        if kernel32 is None:
+            kernel32 = self._init_kernel32()
+            self._kernel32 = kernel32
         process = kernel32.OpenProcess(0x1000, False, process_id.value)
         if not process:
             return False
         try:
-            buffer = ctypes.create_unicode_buffer(32768)
+            buffer = ctypes.create_unicode_buffer(1024)
             length = ctypes.c_ulong(len(buffer))
             if not kernel32.QueryFullProcessImageNameW(
                 process, 0, buffer, ctypes.byref(length)
             ):
-                return False
+                if ctypes.get_last_error() != 122:  # ERROR_INSUFFICIENT_BUFFER
+                    return False
+                buffer = ctypes.create_unicode_buffer(32768)
+                length = ctypes.c_ulong(len(buffer))
+                if not kernel32.QueryFullProcessImageNameW(
+                    process, 0, buffer, ctypes.byref(length)
+                ):
+                    return False
             image_name = Path(buffer.value).name.casefold()
             if image_name not in {"code.exe", "code - insiders.exe"}:
                 return False
@@ -348,19 +375,19 @@ class WindowsKeyboard:
     def press_shortcut(self, shortcut: str) -> None:
         self._require_bound_window_foreground()
         keys = {
-            "A": self._VK_A,
-            "S": self._VK_S,
-            "EDITOR": self._VK_1,
-            "END": 0x23,
+            "A": (self._VK_A, 0),
+            "S": (self._VK_S, 0),
+            "EDITOR": (self._VK_1, 0),
+            "END": (0x23, self._KEYEVENTF_EXTENDEDKEY),
         }
         try:
-            key = keys[shortcut]
+            key, key_flags = keys[shortcut]
         except KeyError as exc:
             raise ValueError(f"Unsupported shortcut: {shortcut}") from exc
         self._send_events([
             (self._VK_CONTROL, 0, 0),
-            (key, 0, 0),
-            (key, 0, self._KEYEVENTF_KEYUP),
+            (key, 0, key_flags),
+            (key, 0, key_flags | self._KEYEVENTF_KEYUP),
             (self._VK_CONTROL, 0, self._KEYEVENTF_KEYUP),
         ])
 
@@ -401,9 +428,11 @@ class TypingEngine:
         self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume.set()
+        self._paused_since_active = False
 
     def pause(self) -> None:
         logger.info("Typing pause requested")
+        self._paused_since_active = True
         self._resume.clear()
 
     def resume(self) -> None:
@@ -416,7 +445,7 @@ class TypingEngine:
         self._resume.set()
 
     def _check_active(self, destination: Path) -> None:
-        was_paused = False
+        was_paused = self._paused_since_active
         while True:
             if self._stop.is_set():
                 logger.warning("Typing stopped by user before next character")
@@ -428,12 +457,16 @@ class TypingEngine:
                 logger.warning("Typing stopped by user before next character")
                 raise TypingError("Typing stopped by the user.")
             if self.keyboard.is_target_active(destination):
-                return
+                if self._resume.is_set():
+                    self._paused_since_active = False
+                    return
+                was_paused = True
+                continue
 
             # A deliberate pause hides/shows CodeFlow, so focus may need a
             # moment to return to VS Code after Resume. Ordinary focus loss
             # still fails promptly and never sends another character.
-            grace = 1.0 if was_paused else 0.15
+            grace = 1.0 if (was_paused or self._paused_since_active) else 0.15
             deadline = time.monotonic() + grace
             while time.monotonic() < deadline:
                 if self._stop.is_set():
@@ -442,7 +475,11 @@ class TypingEngine:
                     was_paused = True
                     break
                 if self.keyboard.is_target_active(destination):
-                    return
+                    if self._resume.is_set():
+                        self._paused_since_active = False
+                        return
+                    was_paused = True
+                    break
                 self._stop.wait(0.01)
             if not self._resume.is_set():
                 was_paused = True
@@ -460,18 +497,6 @@ class TypingEngine:
                 raise TypingError("Typing stopped by the user.")
             if not self._resume.wait(0.05):
                 continue
-            if not self.keyboard.is_target_active(destination):
-                pause_deadline = time.monotonic() + 0.15
-                while (
-                    self._resume.is_set()
-                    and not self._stop.is_set()
-                    and time.monotonic() < pause_deadline
-                ):
-                    self._stop.wait(0.01)
-                if self._stop.is_set():
-                    raise TypingError("Typing stopped by the user.")
-                if not self._resume.is_set():
-                    continue
             self._check_active(destination)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -558,6 +583,17 @@ class TypingEngine:
                     )
                 self.keyboard.type_character(character)
                 typed += 1
+                if typed == resume_from + 1:
+                    logger.info(
+                        "Windows SendInput accepted the first character event for "
+                        "%s; VS Code document receipt is not yet confirmed",
+                        destination,
+                    )
+                    if self.diagnostic is not None:
+                        self.diagnostic(
+                            "First keyboard event accepted by Windows; "
+                            "document receipt not yet confirmed"
+                        )
                 if self.document_verifier is not None:
                     self.document_verifier(
                         destination,
@@ -587,17 +623,6 @@ class TypingEngine:
                     column,
                     destination,
                 )
-                if typed == resume_from + 1:
-                    logger.info(
-                        "Windows SendInput accepted the first character event for "
-                        "%s; VS Code document receipt is not yet confirmed",
-                        destination,
-                    )
-                    if self.diagnostic is not None:
-                        self.diagnostic(
-                            "First keyboard event accepted by Windows; "
-                            "document receipt not yet confirmed"
-                        )
                 if typed == resume_from + 1 or typed % self.checkpoint_interval == 0:
                     logger.info(
                         "Keyboard input submitted through character %d/%d at "

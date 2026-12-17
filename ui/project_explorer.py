@@ -72,6 +72,7 @@ class ProjectTree(QTreeWidget):
 
     def populate(self, result: ScanResult, wpm: int) -> None:
         self._guard = True
+        self.setUpdatesEnabled(False)
         try:
             self.clear()
             self._file_items.clear()
@@ -87,6 +88,7 @@ class ProjectTree(QTreeWidget):
                 self._recompute(self.topLevelItem(i))
             self.expandToDepth(0)
         finally:
+            self.setUpdatesEnabled(True)
             self._guard = False
         self.selection_changed.emit()
 
@@ -140,12 +142,14 @@ class ProjectTree(QTreeWidget):
     def set_wpm(self, wpm: int) -> None:
         self._wpm = wpm
         self._guard = True
+        self.setUpdatesEnabled(False)
         try:
             for item in self._file_items.values():
                 entry = item.data(COL_NAME, ROLE_ENTRY)
                 if entry is not None and entry.is_selectable:
                     item.setText(COL_EST, self._estimate_text(entry))
         finally:
+            self.setUpdatesEnabled(True)
             self._guard = False
 
     def update_status(self, relative_path: Path, text: str) -> None:
@@ -222,28 +226,22 @@ class ProjectTree(QTreeWidget):
     def set_all_checked(self, checked: bool) -> None:
         state = CHECKED if checked else UNCHECKED
         self._guard = True
+        self.setUpdatesEnabled(False)
         try:
             self._set_descendants(self.invisibleRootItem(), state)
             for i in range(self.topLevelItemCount()):
                 self._recompute(self.topLevelItem(i))
         finally:
+            self.setUpdatesEnabled(True)
             self._guard = False
         self.selection_changed.emit()
 
     # ----- queries -----------------------------------------------------
 
-    def _iter_file_items(self, parent: QTreeWidgetItem) -> Iterator[QTreeWidgetItem]:
-        for i in range(parent.childCount()):
-            child = parent.child(i)
-            if child.data(COL_NAME, ROLE_ENTRY) is None:
-                yield from self._iter_file_items(child)
-            else:
-                yield child
-
     def selected_entries(self) -> list[ScanEntry]:
         return [
             item.data(COL_NAME, ROLE_ENTRY)
-            for item in self._iter_file_items(self.invisibleRootItem())
+            for item in self._file_items.values()
             if item.flags() & CHECKABLE and item.checkState(COL_NAME) == CHECKED
         ]
 
@@ -314,6 +312,11 @@ class ProjectExplorerTab(QWidget):
         layout.addWidget(self.tree, 1)
         layout.addLayout(bottom)
 
+        self._has_scan = False
+        self._locked = False
+        self._browse_src = browse_src
+        self._browse_dst = browse_dst
+
         browse_src.clicked.connect(lambda: self._browse(self.source_edit))
         browse_dst.clicked.connect(lambda: self._browse(self.dest_edit))
         self.source_edit.editingFinished.connect(self.paths_changed)
@@ -336,7 +339,7 @@ class ProjectExplorerTab(QWidget):
 
     def _on_selection_changed(self) -> None:
         count = len(self.tree.selected_entries())
-        self.prepare_button.setEnabled(count > 0)
+        self.prepare_button.setEnabled(not self._locked and count > 0)
         self.summary_label.setText(f"{count} file(s) selected")
         self.selection_changed.emit()
 
@@ -351,8 +354,24 @@ class ProjectExplorerTab(QWidget):
         self.dest_edit.setText(destination)
 
     def set_busy(self, busy: bool) -> None:
-        self.scan_button.setEnabled(not busy)
+        self.scan_button.setEnabled(not busy and not self._locked)
         self.scan_button.setText("Scanning..." if busy else "Scan Project")
 
+    def set_locked(self, locked: bool, prepare_text: str | None = None) -> None:
+        self._locked = locked
+        self.source_edit.setReadOnly(locked)
+        self.dest_edit.setReadOnly(locked)
+        self._browse_src.setEnabled(not locked)
+        self._browse_dst.setEnabled(not locked)
+        self.scan_button.setEnabled(not locked)
+        self.assets_check.setEnabled(not locked)
+        if prepare_text is not None:
+            self.prepare_button.setText(prepare_text)
+        elif not locked:
+            self.prepare_button.setText("Build Queue and Prepare Destination")
+        count = len(self.tree.selected_entries())
+        self.prepare_button.setEnabled(not locked and count > 0)
+
     def set_scan_result(self, result: ScanResult, wpm: int) -> None:
+        self._has_scan = True
         self.tree.populate(result, wpm)

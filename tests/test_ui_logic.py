@@ -182,3 +182,90 @@ def test_f10_shows_hides_and_pauses_active_session(window):
 
 def test_f10_is_reserved_as_the_global_visibility_hotkey():
     assert GlobalHotkeys._HOTKEYS[4][0] == "F10"
+
+
+def test_queue_disables_history_and_window_guards_mutations_while_typing(window):
+    class RunningThread:
+        pass
+
+    window._typing_thread = RunningThread()
+    window.queue_tab.set_running(True)
+
+    assert not window.queue_tab.history_button.isEnabled()
+    # Calling scan/prepare/history while typing must be ignored without clearing queue.
+    sentinel = [object()]
+    window._queue = sentinel
+    window._start_scan("nonexistent")
+    window._on_prepare()
+    window._show_session_history()
+    assert window._queue is sentinel
+    window._typing_thread = None
+
+
+def test_background_prepare_populates_queue_and_session(app, window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    src = make_sample_project(tmp_path / "p")
+    dst = tmp_path / "d"
+    window.explorer.set_paths(str(src), str(dst))
+    window._start_scan(str(src))
+    deadline = time.time() + 10
+    while window._thread is not None and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: QMessageBox.StandardButton.Ok)
+
+    window._on_prepare()
+    deadline = time.time() + 10
+    while window._prepare_thread is not None and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+
+    assert window._prepare_thread is None
+    assert window._session_id is not None
+    assert len(window._queue) == 7
+    assert window._session_source_root == src
+    assert window._session_destination_root == dst
+    assert window.tabs.currentWidget() is window.queue_tab
+
+
+def test_restore_session_queue_preserves_overwrite_for_pending_conflicts(window, tmp_path):
+    from core.models import ConflictPolicy, FileStatus, QueueItem
+
+    src = tmp_path / "src"
+    src.mkdir()
+    f = src / "a.py"
+    f.write_text("x = 1\n", encoding="utf-8")
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    (dst / "a.py").write_text("old", encoding="utf-8")
+    result = scan_project(src)
+    item = QueueItem(
+        result.entries[0],
+        dst / "a.py",
+        status=FileStatus.PENDING,
+        conflict=True,
+        conflict_action=ConflictPolicy.OVERWRITE,
+    )
+    sid = window.session_store.create_session(src, dst, [item])
+    window._restore_session_queue(sid, result)
+
+    assert len(window._queue) == 1
+    assert window._queue[0].conflict is True
+    assert window._queue[0].conflict_action is ConflictPolicy.OVERWRITE
+
+
+def test_settings_tab_rejects_nonlocal_ollama_url_on_save(window, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args, **kwargs: warnings.append(args[2]))
+    saved = []
+    window.settings_tab.settings_saved.connect(saved.append)
+    window.settings_tab.ollama_url_edit.setText("https://remote.example.com")
+    window.settings_tab._save()
+
+    assert warnings
+    assert saved == []

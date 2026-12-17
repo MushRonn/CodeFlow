@@ -194,6 +194,10 @@ def prepare_destination(
             report.directories_created += _make_dirs(item.destination.parent)
             if item.entry.kind is not FileKind.EMPTY:
                 continue
+            if item.destination.is_symlink():
+                raise DestinationError(
+                    f"Destination is a symbolic link: {item.entry.relative_path}"
+                )
             if item.destination.exists() and os.path.samefile(
                 item.entry.absolute_path, item.destination
             ):
@@ -221,6 +225,10 @@ def prepare_destination(
                 continue
             try:
                 target = safe_destination_path(dest_root, asset.relative_path)
+                if target.is_symlink():
+                    raise DestinationError(
+                        f"Asset destination is a symbolic link: {asset.relative_path}"
+                    )
                 if target.exists() and asset_policy is not ConflictPolicy.OVERWRITE:
                     report.skipped.append(str(asset.relative_path))
                     continue

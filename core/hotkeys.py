@@ -101,16 +101,12 @@ class GlobalHotkeys(QObject):
                 None, hotkey_id, self._MOD_NOREPEAT, self._HOTKEYS[hotkey_id][1]
             ):
                 error = ctypes.get_last_error()
-                message = (
+                self._registration_error = (
                     f"Could not register global hotkey {self._HOTKEYS[hotkey_id][0]} "
                     f"(Windows error {error})."
                 )
-                if hotkey_id in (2, 4):
-                    self._registration_error = message
-                    break
-                self.failed.emit(message)
-            else:
-                registered.append(hotkey_id)
+                break
+            registered.append(hotkey_id)
         self._ready.set()
         if self._registration_error:
             for hotkey_id in registered:

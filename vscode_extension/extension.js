@@ -40,6 +40,8 @@ function activate(context) {
     let disposed = false;
     let reconnectTimer;
     let reconnectAttempts = 0;
+    let stateRequestCount = 0;
+    let lastLoggedPath;
 
     const connect = () => {
         if (disposed) {
@@ -47,6 +49,7 @@ function activate(context) {
         }
         log(`Connecting to CodeFlow bridge at 127.0.0.1:${port}.`);
         socket = net.createConnection({ host: "127.0.0.1", port });
+        socket.setNoDelay(true);
         receiveBuffer = "";
         socket.setEncoding("utf8");
         socket.on("connect", () => {
@@ -67,12 +70,16 @@ function activate(context) {
             log(`Bridge connection error: ${error.message}`);
         });
         socket.on("close", () => {
+            if (disposed) {
+                log("Bridge socket closed after shutdown.");
+                return;
+            }
             log(`Bridge socket closed; reconnect attempt ${reconnectAttempts + 1}.`);
-            if (!disposed && reconnectAttempts < 40) {
+            if (reconnectAttempts < 40) {
                 reconnectAttempts += 1;
                 log(`Bridge disconnected; reconnecting (${reconnectAttempts}/40).`);
                 reconnectTimer = setTimeout(connect, 500);
-            } else if (!disposed) {
+            } else {
                 log("Bridge reconnect limit reached; typing is disabled.");
             }
         });
@@ -85,7 +92,7 @@ function activate(context) {
     };
 
     const state = (requestId) => {
-        log(`Received editor state request ${requestId}.`);
+        stateRequestCount += 1;
         const editor = vscode.window.activeTextEditor;
         if (!editor || editor.document.uri.scheme !== "file") {
             send({
@@ -95,20 +102,59 @@ function activate(context) {
                 text: "",
                 cursorOffset: null
             });
-            log(`Editor state request ${requestId} returned no active file editor.`);
+            if (lastLoggedPath !== null || stateRequestCount === 1 || stateRequestCount % 100 === 0) {
+                lastLoggedPath = null;
+                log(`Editor state request ${requestId} (#${stateRequestCount}) returned no active file editor.`);
+            }
             return;
         }
+        const activePath = editor.document.uri.fsPath;
         const text = editor.document.getText();
         send({
             id: requestId,
             token,
-            path: editor.document.uri.fsPath,
+            path: activePath,
             text,
             cursorOffset: editor.document.offsetAt(editor.selection.active)
         });
-        log(
-            `Editor state request ${requestId} returned ${text.length} characters ` +
-            `from ${editor.document.uri.fsPath}.`
+        if (activePath !== lastLoggedPath || stateRequestCount === 1 || stateRequestCount % 100 === 0) {
+            lastLoggedPath = activePath;
+            log(
+                `Editor state request ${requestId} (#${stateRequestCount}) returned ${text.length} ` +
+                `characters from ${activePath}.`
+            );
+        }
+    };
+
+    const openFile = (requestId, targetPath) => {
+        if (typeof targetPath !== "string" || !targetPath) {
+            send({
+                id: requestId,
+                token,
+                error: "Open request did not provide a destination path."
+            });
+            return;
+        }
+        log(`Opening destination editor via bridge request ${requestId}: ${targetPath}.`);
+        const uri = vscode.Uri.file(targetPath);
+        vscode.workspace.openTextDocument(uri).then(
+            (doc) => vscode.window.showTextDocument(doc, {
+                viewColumn: vscode.ViewColumn.One,
+                preview: false,
+                preserveFocus: false
+            })
+        ).then(
+            () => {
+                send({ id: requestId, token, ok: true });
+            },
+            (error) => {
+                log(`Open request ${requestId} failed: ${error.stack || error.message}`);
+                send({
+                    id: requestId,
+                    token,
+                    error: `Could not open destination file in VS Code: ${error.message}`
+                });
+            }
         );
     };
 
@@ -135,22 +181,26 @@ function activate(context) {
         }
         if (
             message.type !== "request" ||
-            message.method !== "state" ||
             message.token !== token ||
-            typeof message.id !== "string"
+            typeof message.id !== "string" ||
+            (message.method !== "state" && message.method !== "open")
         ) {
             log("Rejected an invalid or unauthenticated bridge request.");
             socket.destroy();
             return;
         }
         try {
-            state(message.id);
+            if (message.method === "open") {
+                openFile(message.id, message.path);
+            } else {
+                state(message.id);
+            }
         } catch (error) {
-            log(`Editor state request ${message.id} failed: ${error.stack || error.message}`);
+            log(`Editor ${message.method} request ${message.id} failed: ${error.stack || error.message}`);
             send({
                 id: message.id,
                 token,
-                error: `Could not read the active VS Code editor: ${error.message}`
+                error: `Could not process VS Code editor ${message.method} request: ${error.message}`
             });
         }
     };

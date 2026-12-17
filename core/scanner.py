@@ -136,6 +136,13 @@ def detect_line_ending(text: str) -> str:
     return found[0] if len(found) == 1 else "mixed"
 
 
+def _is_reparse_link(path: Path) -> bool:
+    if os.path.islink(path):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(isjunction is not None and isjunction(path))
+
+
 def _build_entry(abs_path: Path, rel_path: Path, size: int, supported: bool) -> ScanEntry:
     if size == 0:
         kind = FileKind.EMPTY if supported else FileKind.UNSUPPORTED
@@ -229,7 +236,7 @@ def scan_project(
             rel = full.relative_to(root_path)
             if name.lower() in excluded:
                 result.excluded_dirs.append(rel)
-            elif os.path.islink(full):
+            elif _is_reparse_link(full):
                 result.skipped_links.append(rel)
             else:
                 kept.append(name)
@@ -239,7 +246,7 @@ def scan_project(
             full = current / name
             rel = full.relative_to(root_path)
             try:
-                if os.path.islink(full):
+                if _is_reparse_link(full):
                     result.skipped_links.append(rel)
                     continue
                 info = full.stat()

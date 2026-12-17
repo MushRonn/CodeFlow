@@ -29,7 +29,7 @@ from ui.dashboard import DashboardTab
 from ui.project_explorer import ProjectExplorerTab
 from ui.queue_view import QueueTab
 from ui.settings_window import SettingsTab
-from ui.workers import AnalysisWorker, ScanWorker, TypingWorker
+from ui.workers import AnalysisWorker, PrepareWorker, ScanWorker, TypingWorker
 from database.sessions import SessionStore
 
 logger = logging.getLogger(__name__)
@@ -53,10 +53,14 @@ class MainWindow(QMainWindow):
         self._result: ScanResult | None = None
         self._queue: list[QueueItem] = []
         self._session_id: str | None = None
+        self._session_source_root: Path | None = None
+        self._session_destination_root: Path | None = None
         self._resume_session_id: str | None = None
         self._status = "Idle"
         self._thread: QThread | None = None
         self._worker: ScanWorker | None = None
+        self._prepare_thread: QThread | None = None
+        self._prepare_worker: PrepareWorker | None = None
         self._typing_thread: QThread | None = None
         self._typing_worker: TypingWorker | None = None
         self._analysis_thread: QThread | None = None
@@ -154,13 +158,19 @@ class MainWindow(QMainWindow):
     # ----- scanning -------------------------------------------------------
 
     def _start_scan(self, source: str) -> None:
-        if self._thread is not None:
+        if self._thread is not None or self._typing_thread is not None or self._prepare_thread is not None:
+            self._resume_session_id = None
             return
         if not source or not Path(source).is_dir():
+            self._resume_session_id = None
             QMessageBox.warning(self, "Scan Project", "Select an existing source folder first.")
             return
         self._on_paths_changed()
         self._queue = []
+        if self._resume_session_id is None:
+            self._session_id = None
+            self._session_source_root = None
+            self._session_destination_root = None
         self.queue_tab.set_queue([], self.settings.estimate_wpm)
         self.explorer.set_busy(True)
         self._set_status("Scanning project")
@@ -273,6 +283,8 @@ class MainWindow(QMainWindow):
         return None
 
     def _on_prepare(self) -> None:
+        if self._typing_thread is not None or self._prepare_thread is not None or self._thread is not None:
+            return
         entries = self.explorer.tree.selected_entries()
         if not entries or self._result is None:
             QMessageBox.information(self, "Prepare", "Select at least one file first.")
@@ -321,31 +333,45 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(self, "Prepare destination", summary) != QMessageBox.StandardButton.Yes:
             return
 
+        self._pending_prepare_roots = (Path(source), Path(destination))
         self._set_status("Preparing destination")
+        self.explorer.set_locked(True, "Preparing...")
         QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            report = prepare_destination(
-                queue, destination, assets=assets, copy_assets=copy_assets,
-                asset_policy=asset_policy,
-            )
-        except (OSError, DestinationError) as exc:
-            logger.exception("Could not prepare destination %s", destination)
-            self._set_status("Destination preparation failed")
-            QMessageBox.critical(self, "Prepare failed", str(exc))
-            return
-        finally:
-            QGuiApplication.restoreOverrideCursor()
+        self._prepare_thread = QThread(self)
+        self._prepare_worker = PrepareWorker(
+            queue,
+            Path(source),
+            Path(destination),
+            assets,
+            copy_assets,
+            asset_policy,
+            self.session_store,
+        )
+        self._prepare_worker.moveToThread(self._prepare_thread)
+        self._prepare_thread.started.connect(self._prepare_worker.run)
+        self._prepare_worker.completed.connect(self._on_prepare_completed)
+        self._prepare_worker.failed.connect(self._on_prepare_failed)
+        self._prepare_worker.completed.connect(self._prepare_thread.quit)
+        self._prepare_worker.failed.connect(self._prepare_thread.quit)
+        self._prepare_thread.finished.connect(self._cleanup_prepare)
+        self._prepare_thread.start()
 
+    def _on_prepare_completed(
+        self,
+        queue: list[QueueItem],
+        report: PrepareReport,
+        session_id: str | None,
+        session_error: str,
+    ) -> None:
         self._queue = queue
-        try:
-            self._session_id = self.session_store.create_session(
-                Path(source), Path(destination), queue
-            )
-        except (OSError, ValueError, sqlite3.Error) as exc:
-            self._session_id = None
+        self._session_id = session_id
+        self._session_source_root, self._session_destination_root = getattr(
+            self, "_pending_prepare_roots", (None, None)
+        )
+        if session_error:
             QMessageBox.critical(
                 self, "Session could not be saved",
-                f"The destination was prepared, but session recovery is unavailable:\n{exc}",
+                f"The destination was prepared, but session recovery is unavailable:\n{session_error}",
             )
         self.queue_tab.set_queue(queue, self.settings.estimate_wpm)
         for item in queue:
@@ -358,6 +384,20 @@ class MainWindow(QMainWindow):
         self._set_status("Idle")
         self.tabs.setCurrentWidget(self.queue_tab)
         self._show_report(report)
+
+    def _on_prepare_failed(self, message: str) -> None:
+        self._set_status("Destination preparation failed")
+        QMessageBox.critical(self, "Prepare failed", message)
+
+    def _cleanup_prepare(self) -> None:
+        QGuiApplication.restoreOverrideCursor()
+        if self._prepare_worker is not None:
+            self._prepare_worker.deleteLater()
+        if self._prepare_thread is not None:
+            self._prepare_thread.deleteLater()
+        self._prepare_worker = None
+        self._prepare_thread = None
+        self.explorer.set_locked(self._typing_thread is not None)
 
     def _show_report(self, report: PrepareReport) -> None:
         text = (
@@ -379,8 +419,8 @@ class MainWindow(QMainWindow):
     # ----- typing, recovery, and local analysis ----------------------------
 
     def _start_typing(self) -> None:
-        if self._typing_thread is not None:
-            logger.info("Ignored Start Typing request: a typing thread is already active")
+        if self._typing_thread is not None or self._prepare_thread is not None:
+            logger.info("Ignored Start Typing request: another background task is active")
             return
         if self._session_id is None:
             logger.warning("Start Typing rejected: no recoverable session is prepared")
@@ -393,6 +433,8 @@ class MainWindow(QMainWindow):
             logger.info("Start Typing ignored: no pending text files")
             QMessageBox.information(self, "Typing", "There are no pending text files to type.")
             return
+        source_root = self._session_source_root or Path(self.explorer.source_dir())
+        destination_root = self._session_destination_root or Path(self.explorer.destination_dir())
         logger.info("Start Typing accepted for session %s", self._session_id)
         try:
             keyboard = WindowsKeyboard()
@@ -408,8 +450,8 @@ class MainWindow(QMainWindow):
             self.settings,
             self._session_id,
             self.session_store,
-            Path(self.explorer.source_dir()),
-            Path(self.explorer.destination_dir()),
+            source_root,
+            destination_root,
             keyboard,
         )
         self._typing_worker.moveToThread(self._typing_thread)
@@ -422,6 +464,7 @@ class MainWindow(QMainWindow):
         self._typing_worker.finished.connect(self._typing_thread.quit)
         self._typing_thread.finished.connect(self._cleanup_typing)
         self.queue_tab.set_running(True)
+        self.explorer.set_locked(True)
         if self._hotkeys_enabled:
             self.hotkeys.set_typing_active(True)
         self._set_status("Typing into VS Code")
@@ -436,12 +479,15 @@ class MainWindow(QMainWindow):
         worker = self._typing_worker
         if worker is None:
             return
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle("Confirm destination editor")
         box.setText(
             "CodeFlow will create or prepare this destination file, open it in a "
-            "new VS Code window, and wait until that editor is foreground before "
+            "VS Code window, and wait until that editor is foreground before "
             "sending keyboard input. Confirm the destination path:"
         )
         box.setInformativeText(path)
@@ -452,6 +498,9 @@ class MainWindow(QMainWindow):
         box.exec()
         clicked = box.clickedButton()
         if clicked is type_button:
+            if self.queue_tab.is_paused:
+                worker.resume()
+                self.queue_tab.set_running(True, paused=False)
             worker.answer_destination("type")
             self.hide()
         elif clicked is skip_button:
@@ -492,12 +541,12 @@ class MainWindow(QMainWindow):
         self._typing_worker = None
         self._typing_thread = None
         self.queue_tab.set_running(False)
+        self.explorer.set_locked(self._prepare_thread is not None)
 
     def _toggle_pause(self) -> None:
         if self._typing_worker is None:
             return
-        paused = self.queue_tab.pause_button.text() == "Pause"
-        if paused:
+        if not self.queue_tab.is_paused:
             self._typing_worker.pause()
             self.queue_tab.set_running(True, paused=True)
             self._set_status("Typing paused")
@@ -523,10 +572,7 @@ class MainWindow(QMainWindow):
         elif key == "F10":
             self._toggle_window_visibility()
 
-    def _toggle_window_visibility(self) -> None:
-        if self.isVisible():
-            self.hide()
-            return
+    def reveal_window(self) -> None:
         if self._typing_worker is not None and not self.queue_tab.is_paused:
             self._typing_worker.pause()
             self.queue_tab.set_running(True, paused=True)
@@ -535,8 +581,14 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _toggle_window_visibility(self) -> None:
+        if self.isVisible():
+            self.hide()
+            return
+        self.reveal_window()
+
     def _retry_failed(self) -> None:
-        if self._session_id is None:
+        if self._session_id is None or self._typing_thread is not None or self._prepare_thread is not None:
             return
         retryable = [
             item for item in self._queue
@@ -593,6 +645,7 @@ class MainWindow(QMainWindow):
                     self._session_id,
                     relative,
                     resume_checkpoint=resume_checkpoint,
+                    conflict_action=ConflictPolicy.OVERWRITE,
                 )
                 item.status = FileStatus.PENDING
                 item.conflict = item.destination.exists()
@@ -601,10 +654,11 @@ class MainWindow(QMainWindow):
                     empty_retries.append(item)
             report = PrepareReport()
             if empty_retries:
+                destination_root = self._session_destination_root or Path(
+                    self.explorer.destination_dir()
+                )
                 try:
-                    report = prepare_destination(
-                        empty_retries, self.explorer.destination_dir()
-                    )
+                    report = prepare_destination(empty_retries, destination_root)
                 except OSError as exc:
                     report.errors.append(str(exc))
                     for item in empty_retries:
@@ -640,6 +694,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "Retry complete", "Failed files were retried.")
 
     def _show_session_history(self) -> None:
+        if self._typing_thread is not None or self._prepare_thread is not None or self._thread is not None:
+            return
         try:
             sessions = self.session_store.list_sessions()
         except sqlite3.Error as exc:
@@ -697,7 +753,6 @@ class MainWindow(QMainWindow):
         box.setDefaultButton(QMessageBox.StandardButton.No)
         if box.exec() != QMessageBox.StandardButton.Yes:
             return
-        self._session_id = session.id
         self._resume_session_id = session.id
         self.explorer.set_paths(session.source_root, session.destination_root)
         self._start_scan(session.source_root)
@@ -705,6 +760,7 @@ class MainWindow(QMainWindow):
     def _restore_session_queue(self, session_id: str, result: ScanResult) -> None:
         entries = {entry.relative_path.as_posix(): entry for entry in result.entries}
         try:
+            session = self.session_store.get_session(session_id)
             records = self.session_store.list_files(session_id)
             restored: list[QueueItem] = []
             for record in records:
@@ -713,12 +769,22 @@ class MainWindow(QMainWindow):
                     raise ValueError(
                         f"Source file is missing or unsupported: {record.relative_path}"
                     )
+                dest_path = Path(record.destination_path)
+                exists = dest_path.exists()
+                conflict_action = record.conflict_action
+                if (
+                    conflict_action is None
+                    and exists
+                    and record.status is FileStatus.PENDING
+                ):
+                    conflict_action = ConflictPolicy.OVERWRITE
                 restored.append(
                     QueueItem(
                         entry=entry,
-                        destination=Path(record.destination_path),
+                        destination=dest_path,
                         status=record.status,
-                        conflict=Path(record.destination_path).exists(),
+                        conflict=exists,
+                        conflict_action=conflict_action,
                     )
                 )
         except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
@@ -727,6 +793,8 @@ class MainWindow(QMainWindow):
             return
         self._queue = restored
         self._session_id = session_id
+        self._session_source_root = Path(session.source_root)
+        self._session_destination_root = Path(session.destination_root)
         self._resume_session_id = None
         self.queue_tab.set_queue(restored, self.settings.estimate_wpm)
         self.tabs.setCurrentWidget(self.queue_tab)
@@ -821,6 +889,16 @@ class MainWindow(QMainWindow):
                 )
                 event.ignore()
                 return
+        if self._prepare_thread is not None:
+            self._prepare_thread.quit()
+            self._prepare_thread.wait(15000)
+            if self._prepare_thread.isRunning():
+                QMessageBox.warning(
+                    self, "Prepare is stopping",
+                    "Destination preparation has not finished yet. Wait before closing.",
+                )
+                event.ignore()
+                return
         if self._typing_worker is not None:
             self._typing_worker.stop()
         if self._typing_thread is not None:
@@ -834,6 +912,7 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
         if self._analysis_thread is not None:
+            self._analysis_thread.quit()
             self._analysis_thread.wait(3000)
             if self._analysis_thread.isRunning():
                 QMessageBox.warning(
