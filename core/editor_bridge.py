@@ -206,14 +206,18 @@ class VSCodeEditorBridge:
                         remaining,
                         cancelled,
                     )
-                    if response.get("id") != request_id:
-                        raise EditorBridgeError(
-                            "VS Code bridge returned an out-of-order response."
-                        )
                     if response.get("token") != self._token:
                         raise EditorBridgeError(
                             "VS Code bridge response failed authentication."
                         )
+                    if response.get("id") != request_id:
+                        logger.warning(
+                            "Ignoring stale VS Code editor response %s while "
+                            "waiting for request %s",
+                            response.get("id"),
+                            request_id,
+                        )
+                        continue
                     if response.get("error"):
                         raise EditorBridgeError(str(response["error"]))
                     path_value = response.get("path")
@@ -234,7 +238,14 @@ class VSCodeEditorBridge:
                             "VS Code bridge returned an invalid caret position."
                         )
                     return EditorState(path_value, text_value, cursor_value)
-            except (EditorBridgeError, OSError, TimeoutError, ValueError):
+            except TimeoutError:
+                logger.warning(
+                    "Timed out waiting for VS Code editor response %s; "
+                    "keeping the authenticated bridge open",
+                    request_id,
+                )
+                raise
+            except (EditorBridgeError, OSError, ValueError):
                 self._drop_connection(connection)
                 raise
 
@@ -299,13 +310,19 @@ class VSCodeEditorBridge:
         expected_cursor = len(expected_text.encode("utf-16-le")) // 2
         deadline = time.monotonic() + timeout
         last_state: EditorState | None = None
+        last_timeout: TimeoutError | None = None
         while time.monotonic() < deadline:
             if cancelled is not None and cancelled():
                 raise EditorBridgeError("VS Code document verification was cancelled.")
-            state = self.get_state(
-                timeout=min(0.5, max(0.05, deadline - time.monotonic())),
-                cancelled=cancelled,
-            )
+            try:
+                state = self.get_state(
+                    timeout=min(0.5, max(0.05, deadline - time.monotonic())),
+                    cancelled=cancelled,
+                )
+            except TimeoutError as exc:
+                last_timeout = exc
+                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+                continue
             last_state = state
             if state.path is None or os.path.normcase(
                 str(Path(state.path).resolve())
@@ -328,8 +345,12 @@ class VSCodeEditorBridge:
         actual = last_state.text if last_state is not None else ""
         from core.vscode import describe_text_mismatch
 
+        timeout_detail = (
+            f"Last bridge response: {last_timeout}. " if last_timeout else ""
+        )
         raise EditorBridgeError(
             f"VS Code did not receive the submitted keyboard character in "
             f"{destination} within {timeout:.1f} seconds. "
+            f"{timeout_detail}"
             f"{describe_text_mismatch(expected_text, actual)}"
         )

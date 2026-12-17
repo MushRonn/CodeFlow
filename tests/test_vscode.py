@@ -118,15 +118,26 @@ def test_typing_session_launches_with_editor_bridge_extension(tmp_path, monkeypa
 
     try:
         controller.open_destination(destination, workspace_file=workspace)
-        assert commands[0][1:5] == [
+        profile_index = commands[0].index("--user-data-dir")
+        assert Path(commands[0][profile_index + 1]) == workspace.with_suffix(".user-data")
+        assert commands[0][1:profile_index] == [
             "--new-window",
             "--disable-workspace-trust",
+        ]
+        assert commands[0][profile_index + 2:profile_index + 5] == [
             (
                 "--extensionDevelopmentPath="
                 + str(Path(__file__).resolve().parents[1] / "vscode_extension")
             ),
             str(workspace),
+            "--goto",
         ]
+        assert (
+            json.loads(workspace.read_text(encoding="utf-8"))["settings"][
+                "codeflow.editorBridgeLog"
+            ]
+            == str(workspace.with_suffix(".bridge.log"))
+        )
         assert launch_options[0]["env"]["CODEFLOW_BRIDGE_PORT"].isdigit()
         assert launch_options[0]["env"]["CODEFLOW_BRIDGE_TOKEN"]
         assert launch_options[0]["env"]["CODEFLOW_BRIDGE_LOG"].endswith(".bridge.log")

@@ -174,6 +174,7 @@ class VSCodeController:
         self._editor_bridge: VSCodeEditorBridge | None = None
         self._typing_line_ending = "\n"
         self._bridge_log: Path | None = None
+        self._typing_user_data_dir: Path | None = None
 
     @property
     def typing_workspace(self) -> Path | None:
@@ -195,6 +196,7 @@ class VSCodeController:
         self._typing_workspace = workspace_path
         self._typing_owner = workspace_path.with_suffix(".owner.json")
         self._bridge_log = workspace_path.with_suffix(".bridge.log")
+        self._typing_user_data_dir = workspace_path.with_suffix(".user-data")
         self._bridge_log.unlink(missing_ok=True)
         self._destination_root = destination_root.resolve()
         self._editor_bridge = VSCodeEditorBridge()
@@ -206,6 +208,7 @@ class VSCodeController:
             "window.title": "${activeEditorLong}",
             "codeflow.editorBridgePort": self._editor_bridge.port,
             "codeflow.editorBridgeToken": self._editor_bridge.token,
+            "codeflow.editorBridgeLog": str(self._bridge_log),
         }
         if follow_cursor:
             editor_settings.update(_EDITOR_TRACKING_SETTINGS)
@@ -223,7 +226,7 @@ class VSCodeController:
             self._typing_owner = None
             self._typing_settings = {}
             self._bridge_log = None
-            self._bridge_log = None
+            self._typing_user_data_dir = None
             raise
         return workspace_path
 
@@ -276,6 +279,7 @@ class VSCodeController:
             self._typing_workspace = None
             self._typing_owner = None
             self._typing_settings = {}
+            self._typing_user_data_dir = None
 
     def open_destination(
         self,
@@ -291,6 +295,13 @@ class VSCodeController:
             command = [str(executable), "--new-window"]
             if self._editor_bridge is not None:
                 command.append("--disable-workspace-trust")
+                if self._typing_user_data_dir is None:
+                    raise VSCodeError(
+                        "The isolated CodeFlow VS Code profile was not prepared."
+                    )
+                command.extend(
+                    ["--user-data-dir", str(self._typing_user_data_dir)]
+                )
                 extension_path = (
                     Path(__file__).resolve().parent.parent / "vscode_extension"
                 )

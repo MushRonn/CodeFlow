@@ -23,6 +23,48 @@ def test_bridge_logs_connection_timeout(caplog):
         bridge.close()
 
 
+def test_bridge_keeps_connection_after_slow_reply_and_ignores_stale_state(tmp_path):
+    destination = tmp_path / "main.py"
+    bridge = VSCodeEditorBridge()
+    connection, stream = connect_fake_extension(bridge)
+
+    def serve_delayed_state():
+        first = json.loads(stream.readline().decode("utf-8"))
+        second = json.loads(stream.readline().decode("utf-8"))
+        for request, text in ((first, "stale"), (second, "current")):
+            stream.write(
+                (
+                    json.dumps(
+                        {
+                            "id": request["id"],
+                            "token": request["token"],
+                            "path": str(destination.resolve()),
+                            "text": text,
+                            "cursorOffset": len(text),
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+        stream.flush()
+
+    server = threading.Thread(target=serve_delayed_state, daemon=True)
+    server.start()
+
+    try:
+        with pytest.raises(TimeoutError, match="Timed out"):
+            bridge.get_state(timeout=0.05)
+
+        assert bridge._connection_ready.is_set()
+        state = bridge.get_state(timeout=0.5)
+        assert state.text == "current"
+        assert state.cursor_offset == len("current")
+    finally:
+        bridge.close()
+        stream.close()
+        connection.close()
+
+
 def connect_fake_extension(bridge: VSCodeEditorBridge):
     connection = socket.create_connection(("127.0.0.1", bridge.port), timeout=1)
     stream = connection.makefile("rwb")
