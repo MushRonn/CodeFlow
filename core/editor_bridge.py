@@ -49,6 +49,7 @@ class VSCodeEditorBridge:
             daemon=True,
         )
         self._thread.start()
+        logger.info("VS Code editor bridge listening on 127.0.0.1:%d", self.port)
 
     @property
     def token(self) -> str:
@@ -77,6 +78,7 @@ class VSCodeEditorBridge:
                 return
             connection.settimeout(0.5)
             try:
+                logger.info("Received VS Code editor bridge connection")
                 hello = self._read_json_line(connection, bytearray(), 3.0)
                 if (
                     hello.get("type") != "hello"
@@ -154,12 +156,20 @@ class VSCodeEditorBridge:
         timeout: float,
         cancelled: Callable[[], bool] | None = None,
     ) -> None:
+        logger.info(
+            "Waiting up to %.1f seconds for VS Code companion extension connection",
+            timeout,
+        )
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if cancelled is not None and cancelled():
                 raise EditorBridgeError("VS Code editor activation was cancelled.")
             if self._connection_ready.wait(0.1):
                 return
+        logger.error(
+            "VS Code companion extension did not connect within %.1f seconds",
+            timeout,
+        )
         raise EditorBridgeError(
             "The CodeFlow VS Code companion extension did not connect. "
             "No keyboard input was sent."

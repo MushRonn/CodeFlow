@@ -173,6 +173,7 @@ class VSCodeController:
         self._destination_root: Path | None = None
         self._editor_bridge: VSCodeEditorBridge | None = None
         self._typing_line_ending = "\n"
+        self._bridge_log: Path | None = None
 
     @property
     def typing_workspace(self) -> Path | None:
@@ -193,6 +194,8 @@ class VSCodeController:
 
         self._typing_workspace = workspace_path
         self._typing_owner = workspace_path.with_suffix(".owner.json")
+        self._bridge_log = workspace_path.with_suffix(".bridge.log")
+        self._bridge_log.unlink(missing_ok=True)
         self._destination_root = destination_root.resolve()
         self._editor_bridge = VSCodeEditorBridge()
         editor_settings = _EDITOR_AUTOMATION_SETTINGS.copy()
@@ -219,6 +222,8 @@ class VSCodeController:
             self._typing_workspace = None
             self._typing_owner = None
             self._typing_settings = {}
+            self._bridge_log = None
+            self._bridge_log = None
             raise
         return workspace_path
 
@@ -285,6 +290,7 @@ class VSCodeController:
         try:
             command = [str(executable), "--new-window"]
             if self._editor_bridge is not None:
+                command.append("--disable-workspace-trust")
                 extension_path = (
                     Path(__file__).resolve().parent.parent / "vscode_extension"
                 )
@@ -297,12 +303,22 @@ class VSCodeController:
             if workspace_file is not None:
                 command.append(str(workspace_file))
             command.extend(["--goto", f"{target}:1:1"])
-            subprocess.Popen(command, close_fds=True)
-            logger.info("VS Code launch request submitted for %s", target)
+            logger.info("Launching VS Code with arguments: %r", command[1:])
+            environment = os.environ.copy()
+            if self._editor_bridge is not None:
+                environment["CODEFLOW_BRIDGE_PORT"] = str(self._editor_bridge.port)
+                environment["CODEFLOW_BRIDGE_TOKEN"] = self._editor_bridge.token
+                if self._bridge_log is not None:
+                    environment["CODEFLOW_BRIDGE_LOG"] = str(self._bridge_log)
+            process = subprocess.Popen(command, close_fds=True, env=environment)
+            logger.info(
+                "VS Code launch request submitted for %s (PID %s)",
+                target,
+                process.pid if process is not None else "unknown",
+            )
         except OSError as exc:
             raise VSCodeError(f"Could not open VS Code: {exc}") from exc
 
-        self.wait_for_active(target, self.activation_timeout, cancelled)
         if self._editor_bridge is not None:
             try:
                 self._editor_bridge.wait_for_connection(
@@ -312,7 +328,22 @@ class VSCodeController:
                     target, self.activation_timeout, cancelled
                 )
             except EditorBridgeError as exc:
-                raise VSCodeError(str(exc)) from exc
+                detail = str(exc)
+                if self._bridge_log is not None and self._bridge_log.is_file():
+                    try:
+                        tail = self._bridge_log.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).splitlines()[-20:]
+                        if tail:
+                            detail += "\nVS Code companion bridge log:\n" + "\n".join(tail)
+                    except OSError as log_error:
+                        logger.warning(
+                            "Could not read VS Code companion bridge log %s: %s",
+                            self._bridge_log,
+                            log_error,
+                        )
+                raise VSCodeError(detail) from exc
+        self.wait_for_active(target, self.activation_timeout, cancelled)
         return target
 
     def verify_editor_document(

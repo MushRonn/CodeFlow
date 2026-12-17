@@ -641,6 +641,15 @@ def test_worker_resets_overwritten_destination_for_source_line_endings(
             "  };\n"
             "}\n",
         ),
+        (
+            "stress-300-lines.php",
+            "<?php\n"
+            + "\n".join(
+                f"$value{line} = \"line {line}\";"
+                for line in range(1, 301)
+            )
+            + "\n",
+        ),
         ("long.txt", "x" * 12569),
         ("ten.txt", "0123456789"),
         ("hundred.txt", "a" * 100),

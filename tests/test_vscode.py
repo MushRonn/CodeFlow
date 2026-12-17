@@ -14,6 +14,12 @@ from core.vscode import (
 )
 
 
+def test_companion_extension_activates_immediately():
+    package_path = Path(__file__).resolve().parents[1] / "vscode_extension" / "package.json"
+    package = json.loads(package_path.read_text(encoding="utf-8"))
+    assert "*" in package["activationEvents"]
+
+
 class FakeKeyboard:
     def __init__(self) -> None:
         self.active = True
@@ -90,29 +96,41 @@ def test_typing_session_launches_with_editor_bridge_extension(tmp_path, monkeypa
     commands = []
     controller = VSCodeController(FakeKeyboard())
     workspace = controller.begin_typing_session(tmp_path / "out", "bridge-session", False)
-    controller.wait_for_active = lambda destination, timeout, cancelled=None: None
+    activation_order = []
+    controller.wait_for_active = (
+        lambda destination, timeout, cancelled=None: activation_order.append("window")
+    )
     controller._editor_bridge.wait_for_connection = (
-        lambda timeout, cancelled=None: None
+        lambda timeout, cancelled=None: activation_order.append("bridge")
     )
     controller._editor_bridge.wait_for_editor = (
-        lambda destination, timeout, cancelled=None: None
+        lambda destination, timeout, cancelled=None: activation_order.append("editor")
     )
     monkeypatch.setattr("core.vscode.find_vscode_executable", lambda configured="": executable)
-    monkeypatch.setattr(
-        "core.vscode.subprocess.Popen",
-        lambda args, **kwargs: commands.append(args),
-    )
+    launch_options = []
+
+    def launch(args, **kwargs):
+        commands.append(args)
+        launch_options.append(kwargs)
+        return None
+
+    monkeypatch.setattr("core.vscode.subprocess.Popen", launch)
 
     try:
         controller.open_destination(destination, workspace_file=workspace)
-        assert commands[0][1:4] == [
+        assert commands[0][1:5] == [
             "--new-window",
+            "--disable-workspace-trust",
             (
                 "--extensionDevelopmentPath="
                 + str(Path(__file__).resolve().parents[1] / "vscode_extension")
             ),
             str(workspace),
         ]
+        assert launch_options[0]["env"]["CODEFLOW_BRIDGE_PORT"].isdigit()
+        assert launch_options[0]["env"]["CODEFLOW_BRIDGE_TOKEN"]
+        assert launch_options[0]["env"]["CODEFLOW_BRIDGE_LOG"].endswith(".bridge.log")
+        assert activation_order == ["bridge", "editor", "window"]
     finally:
         controller.restore_typing_session()
 

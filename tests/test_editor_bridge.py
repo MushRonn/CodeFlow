@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import socket
 import threading
 
@@ -8,6 +9,18 @@ import pytest
 
 from core.editor_bridge import EditorBridgeError, VSCodeEditorBridge
 from core.vscode import VSCodeController
+
+
+def test_bridge_logs_connection_timeout(caplog):
+    bridge = VSCodeEditorBridge()
+    try:
+        with caplog.at_level(logging.ERROR, logger="core.editor_bridge"):
+            with pytest.raises(EditorBridgeError, match="did not connect"):
+                bridge.wait_for_connection(timeout=0)
+
+        assert "did not connect within" in caplog.text
+    finally:
+        bridge.close()
 
 
 def connect_fake_extension(bridge: VSCodeEditorBridge):

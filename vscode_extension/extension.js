@@ -1,13 +1,39 @@
 "use strict";
 
 const net = require("node:net");
+const fs = require("node:fs");
 const vscode = require("vscode");
 
 function activate(context) {
+    const logPath = process.env.CODEFLOW_BRIDGE_LOG;
+    const log = (message) => {
+        const line = `${new Date().toISOString()} ${message}\n`;
+        if (logPath) {
+            try {
+                fs.appendFileSync(logPath, line, "utf8");
+            } catch (_) {}
+        }
+    };
+    const output = vscode.window.createOutputChannel("CodeFlow Editor Bridge");
+    context.subscriptions.push(output);
     const config = vscode.workspace.getConfiguration("codeflow");
-    const port = config.get("editorBridgePort");
-    const token = config.get("editorBridgeToken");
+    const environmentPort = Number(process.env.CODEFLOW_BRIDGE_PORT);
+    const port = Number.isInteger(environmentPort) && environmentPort > 0
+        ? environmentPort
+        : config.get("editorBridgePort");
+    const token = process.env.CODEFLOW_BRIDGE_TOKEN
+        || config.get("editorBridgeToken");
+    log(
+        `Extension activated for ${vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "no workspace"}; ` +
+        `bridge port ${Number.isInteger(port) ? port : "invalid"}.`
+    );
+    output.appendLine(
+        `Extension activated for ${vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "no workspace"}; ` +
+        `bridge port ${Number.isInteger(port) ? port : "invalid"}.`
+    );
     if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof token !== "string" || !token) {
+        log("Bridge settings are missing or invalid; connection was not attempted.");
+        output.appendLine("Bridge settings are missing or invalid; connection was not attempted.");
         return;
     }
 
@@ -16,17 +42,19 @@ function activate(context) {
     let disposed = false;
     let reconnectTimer;
     let reconnectAttempts = 0;
-    const output = vscode.window.createOutputChannel("CodeFlow Editor Bridge");
-    context.subscriptions.push(output);
 
     const connect = () => {
         if (disposed) {
             return;
         }
+        log(`Connecting to CodeFlow bridge at 127.0.0.1:${port}.`);
+        output.appendLine(`Connecting to CodeFlow bridge at 127.0.0.1:${port}.`);
         socket = net.createConnection({ host: "127.0.0.1", port });
         receiveBuffer = "";
         socket.setEncoding("utf8");
         socket.on("connect", () => {
+            log("Bridge socket connected; sending authenticated hello.");
+            output.appendLine("Bridge socket connected; sending authenticated hello.");
             send({ type: "hello", token });
         });
         socket.on("data", (chunk) => {
@@ -40,9 +68,11 @@ function activate(context) {
             }
         });
         socket.on("error", (error) => {
+            log(`Bridge connection error: ${error.message}`);
             output.appendLine(`Bridge connection error: ${error.message}`);
         });
         socket.on("close", () => {
+            log(`Bridge socket closed; reconnect attempt ${reconnectAttempts + 1}.`);
             if (!disposed && reconnectAttempts < 40) {
                 reconnectAttempts += 1;
                 output.appendLine(
@@ -101,6 +131,7 @@ function activate(context) {
         }
         if (message.type === "ready" && message.token === token) {
             reconnectAttempts = 0;
+            output.appendLine("Bridge authentication completed.");
             return;
         }
         if (
