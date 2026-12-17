@@ -277,6 +277,7 @@ class TypingWorker(QObject):
         active_checkpoint_chars = 0
         finished_success = False
         finished_message = ""
+        destination_confirmed = False
         try:
             self._report_stage("worker_started", f"session {self.session_id}")
             records = {
@@ -351,7 +352,14 @@ class TypingWorker(QObject):
                 )
                 if not validation.ok:
                     raise DestinationError("\n".join(validation.errors))
-                decision = self._confirm_destination(destination)
+                if destination_confirmed:
+                    decision = "type"
+                    self._report_stage(
+                        "destination_auto_approved",
+                        f"{record.relative_path}: continuing the confirmed typing session",
+                    )
+                else:
+                    decision = self._confirm_destination(destination)
                 if decision == "skip":
                     self._report_stage(
                         "file_skipped", record.relative_path
@@ -376,6 +384,7 @@ class TypingWorker(QObject):
                     )
                     item.status = FileStatus.INTERRUPTED
                     break
+                destination_confirmed = True
 
                 validation = validate_directories(
                     self.source_root, self.destination_root

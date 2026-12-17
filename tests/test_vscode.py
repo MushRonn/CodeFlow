@@ -160,6 +160,17 @@ def test_typing_session_launches_with_editor_bridge_extension(tmp_path, monkeypa
         assert launch_options[0]["env"]["CODEFLOW_BRIDGE_TOKEN"]
         assert launch_options[0]["env"]["CODEFLOW_BRIDGE_LOG"].endswith(".bridge.log")
         assert activation_order == ["bridge", "editor", "window"]
+
+        next_destination = tmp_path / "out" / "next.py"
+        controller.open_destination(next_destination, workspace_file=workspace)
+        assert "--reuse-window" in commands[1]
+        assert "--new-window" not in commands[1]
+        assert commands[1][-3:] == [
+            str(workspace),
+            "--goto",
+            f"{next_destination.resolve()}:1:1",
+        ]
+        assert activation_order[-3:] == ["bridge", "editor", "window"]
     finally:
         controller.restore_typing_session()
 

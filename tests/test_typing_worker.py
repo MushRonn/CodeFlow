@@ -359,9 +359,15 @@ def test_worker_repeats_exact_python_diagnostic_ten_times(tmp_path, monkeypatch)
 
     worker.vscode.open_destination = open_destination
     worker.vscode.wait_for_active = lambda destination, timeout, cancelled=None: None
-    worker.destination_requested.connect(
-        lambda path: worker.answer_destination("type")
-    )
+    prompted_destinations = []
+
+    def confirm_first_destination(path):
+        prompted_destinations.append(path)
+        worker.answer_destination("type")
+
+    worker.destination_requested.connect(confirm_first_destination)
+    diagnostics = []
+    worker.diagnostic_status.connect(diagnostics.append)
     finished = []
     worker.finished.connect(
         lambda success, message: finished.append((success, message))
@@ -370,7 +376,14 @@ def test_worker_repeats_exact_python_diagnostic_ten_times(tmp_path, monkeypatch)
     worker.run()
 
     assert finished == [(True, "completed")]
+    assert prompted_destinations == [
+        str(destination_root / items[0].entry.relative_path)
+    ]
     assert len(keyboard.characters) == len(source_text) * 10
+    assert sum(
+        stage.startswith("destination_auto_approved:")
+        for stage in diagnostics
+    ) == 9
     assert all(
         (destination_root / item.entry.relative_path).read_bytes() == source_bytes
         for item in items

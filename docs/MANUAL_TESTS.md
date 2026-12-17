@@ -24,26 +24,27 @@ Win32 input injection, global hotkey delivery, or Windows restart behavior.
 |---|------|----------|
 | 10 | Start typing with VS Code missing or the executable path invalid | Clear error; no keyboard input is sent. |
 | 11 | Start typing a file with VS Code open | CodeFlow opens a session-isolated VS Code profile and extension directory with only its temporary companion extension, opens the exact destination editor without welcome/sign-in UI, then requires that VS Code window to be foreground before typing. |
-| 12 | At the per-file prompt, select Stop | No source text is typed; file is marked interrupted. |
-| 13 | Confirm a file, then keep focus outside its VS Code editor | Typing waits; it does not type into CodeFlow or another application. |
-| 14 | Confirm, then allow the new VS Code destination editor to become foreground | Characters appear one at a time; the clipboard is not changed by CodeFlow. |
-| 15 | Type nested Python/PHP/JavaScript, including PHP `<?=` tags, spaces, tabs, comments, blank lines, and consecutive newlines | Saved text matches source characters and indentation exactly; PHP tools do not inject a closing tag; LF and CRLF are preserved. |
-| 16 | Switch focus to Notepad during typing | Typing stops before additional characters are sent and reports focus loss. |
-| 17 | Select Realistic, Balanced, and Instant modes at different WPM values | Realistic has the longest pauses, Balanced shorter pauses, Instant no intentional delays. |
-| 18 | Press F8 during a long file, then press F8 again | Typing pauses and resumes; progress remains accurate. |
-| 19 | Press Esc during a long file | Typing stops promptly; file is marked interrupted and offers verified-checkpoint resume or restart. |
-| 20 | Compare saved output with source | Decoded text, indentation, and uniform LF/CRLF line endings match exactly. |
-| 21 | Retry a skipped/failed/interrupted file | Choose resume or restart; resume proceeds only when the saved destination exactly matches its verified checkpoint. |
-| 22 | Queue an empty file | It is created empty; it is not sent through the typing engine. |
-| 23 | Select and preview a saved HTML destination | The default browser opens the local destination file. |
+| 12 | Confirm the first queued destination and complete it with more queued files remaining | The verified file completes, CodeFlow reuses the same VS Code window for the next destination, and continues without another confirmation prompt. |
+| 13 | At the first destination prompt, select Stop or Skip | Stop ends the session before input; Skip marks only that file skipped and asks confirmation for the next destination. |
+| 14 | Confirm the first destination, then keep focus outside its VS Code editor | Typing waits; it does not type into CodeFlow or another application. |
+| 15 | Confirm the first destination, then allow the VS Code destination editor to be foreground | Characters appear one at a time; the clipboard is not changed by CodeFlow. |
+| 16 | Type nested Python/PHP/JavaScript, including PHP `<?=` tags, spaces, tabs, comments, blank lines, and consecutive newlines | Saved text matches source characters and indentation exactly; PHP tools do not inject a closing tag; LF and CRLF are preserved. |
+| 17 | Switch focus to Notepad during typing | Typing stops before additional characters are sent and reports focus loss. |
+| 18 | Select Realistic, Balanced, and Instant modes at different WPM values | Realistic has the longest pauses, Balanced shorter pauses, Instant no intentional delays. |
+| 19 | Press F8 during a long file, then press F8 again | Typing pauses and resumes; progress remains accurate. |
+| 20 | Press Esc during a long file | Typing stops promptly; file is marked interrupted and offers verified-checkpoint resume or restart. |
+| 21 | Compare saved output with source | Decoded text, indentation, and uniform LF/CRLF line endings match exactly. |
+| 22 | Retry a skipped/failed/interrupted file | Choose resume or restart; resume proceeds only when the saved destination exactly matches its verified checkpoint. |
+| 23 | Queue an empty file | It is created empty; it is not sent through the typing engine. |
+| 24 | Select and preview a saved HTML destination | The default browser opens the local destination file. |
 
 ## Sessions, hotkeys, and AI
 
 | # | Test | Expected |
 |---|------|----------|
-| 24 | Complete multiple files and open Session History | File statuses and attempt counts are visible. |
-| 25 | Stop during typing, close CodeFlow normally, reopen, choose history | Interrupted file can be retried; completed files remain completed. |
-| 26 | Simulate an application crash while a file is in progress, then restart | SQLite recovery marks the active file interrupted and offers session history. |
+| 25 | Complete multiple files and open Session History | File statuses and attempt counts are visible. |
+| 26 | Stop during typing, close CodeFlow normally, reopen, choose history | Interrupted file can be retried; completed files remain completed. |
+| 27 | Simulate an application crash while a file is in progress, then restart | SQLite recovery marks the active file interrupted and offers session history. |
 | 27 | Press F9 while CodeFlow is open but idle | The prepared queue starts; no active text editor is modified before confirmation. |
 | 28 | Check F8/Esc while typing and after the session finishes | They pause/stop during typing; after typing they are not registered by CodeFlow. |
 | 29 | Run without Ollama installed | Application remains fully usable; analysis reports that Ollama is unavailable. |

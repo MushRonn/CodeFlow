@@ -32,6 +32,14 @@ automated-test coverage added. The latest live session did not complete.
   dedicated empty `--extensions-dir` (while retaining CodeFlow's development
   companion), hide Chat's secondary sidebar, and hide its title-bar sign-in
   control.
+- The latest request showed a confirmation dialog appearing after
+  `allowlist.php` completed. The worker now asks for destination confirmation
+  once before the first file it will type; after that file completes and is
+  saved/verified, it automatically advances through remaining queued files.
+  The VS Code controller reuses the same isolated window after the first file
+  instead of spawning a new window for each destination. Stop/skip behavior
+  remains available at the initial confirmation, and errors/focus loss still
+  stop the run safely.
 - Found and fixed the VS Code launch/Popen path so normal and companion launches
   now both execute.
 - Changed the companion extension to activate immediately instead of waiting
@@ -85,6 +93,9 @@ automated-test coverage added. The latest live session did not complete.
 - The isolated extension directory and Chat/sidebar suppression have automated
   launch/configuration coverage but still need confirmation in an actual VS
   Code typing session.
+- Automatic multi-file advancement and same-window reuse have focused automated
+  regression coverage; live multi-file completion still needs verification on
+  the user's Windows desktop.
 - A live retry was attempted after the changes, but desktop automation was
   interrupted by detected user input while selecting the Queue tab. No further
   UI actions were forced.

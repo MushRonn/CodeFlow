@@ -185,6 +185,7 @@ class VSCodeController:
         self._bridge_log: Path | None = None
         self._typing_user_data_dir: Path | None = None
         self._typing_extensions_dir: Path | None = None
+        self._typing_window_opened = False
 
     @property
     def typing_workspace(self) -> Path | None:
@@ -211,6 +212,7 @@ class VSCodeController:
         self._bridge_log = workspace_path.with_suffix(".bridge.log")
         self._typing_user_data_dir = typing_user_data_dir
         self._typing_extensions_dir = typing_extensions_dir
+        self._typing_window_opened = False
         self._bridge_log.unlink(missing_ok=True)
         self._destination_root = destination_root.resolve()
         self._editor_bridge = VSCodeEditorBridge()
@@ -248,6 +250,7 @@ class VSCodeController:
             self._bridge_log = None
             self._typing_user_data_dir = None
             self._typing_extensions_dir = None
+            self._typing_window_opened = False
             raise
         return workspace_path
 
@@ -302,6 +305,7 @@ class VSCodeController:
             self._typing_settings = {}
             self._typing_user_data_dir = None
             self._typing_extensions_dir = None
+            self._typing_window_opened = False
 
     def open_destination(
         self,
@@ -314,8 +318,11 @@ class VSCodeController:
         target.parent.mkdir(parents=True, exist_ok=True)
         executable = find_vscode_executable(self.executable)
         try:
-            command = [str(executable), "--new-window"]
+            command = [str(executable)]
             if self._editor_bridge is not None:
+                command.append(
+                    "--reuse-window" if self._typing_window_opened else "--new-window"
+                )
                 command.extend(["--disable-workspace-trust", "--skip-welcome"])
                 if self._typing_user_data_dir is None:
                     raise VSCodeError(
@@ -340,6 +347,8 @@ class VSCodeController:
                         f"{extension_path}"
                     )
                 command.append(f"--extensionDevelopmentPath={extension_path}")
+            else:
+                command.append("--new-window")
             if workspace_file is not None:
                 command.append(str(workspace_file))
             command.extend(["--goto", f"{target}:1:1"])
@@ -383,6 +392,7 @@ class VSCodeController:
                             log_error,
                         )
                 raise VSCodeError(detail) from exc
+            self._typing_window_opened = True
         self.wait_for_active(target, self.activation_timeout, cancelled)
         return target
 
