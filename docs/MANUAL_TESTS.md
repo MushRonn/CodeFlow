@@ -23,7 +23,7 @@ Win32 input injection, global hotkey delivery, or Windows restart behavior.
 | # | Test | Expected |
 |---|------|----------|
 | 10 | Start typing with VS Code missing or the executable path invalid | Clear error; no keyboard input is sent. |
-| 11 | Start typing a file with VS Code open | CodeFlow opens a session-isolated VS Code profile with its temporary companion extension, confirms the exact active editor path, then requires the exact VS Code window to be foreground before typing. |
+| 11 | Start typing a file with VS Code open | CodeFlow opens a session-isolated VS Code profile and extension directory with only its temporary companion extension, opens the exact destination editor without welcome/sign-in UI, then requires that VS Code window to be foreground before typing. |
 | 12 | At the per-file prompt, select Stop | No source text is typed; file is marked interrupted. |
 | 13 | Confirm a file, then keep focus outside its VS Code editor | Typing waits; it does not type into CodeFlow or another application. |
 | 14 | Confirm, then allow the new VS Code destination editor to become foreground | Characters appear one at a time; the clipboard is not changed by CodeFlow. |

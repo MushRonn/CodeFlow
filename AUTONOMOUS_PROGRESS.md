@@ -16,6 +16,22 @@ automated-test coverage added. The latest live session did not complete.
   `intelephense.shortOpenEchoAutoClose: false`. This is distinct from VS Code's
   `editor.autoClosingBrackets` setting and is restored with the rest of the
   temporary workspace settings when the typing session ends.
+- Diagnosed the next live failure: the isolated VS Code profile used the
+  default `workbench.startupEditor: "welcomePage"` and enabled its welcome
+  sign-in card. The modal displaced the destination editor; bridge verification
+  then reported `active document: none` and stopped typing safely. VS Code's
+  bundled onboarding code revealed that the separate 2026 sign-in wizard is
+  controlled by `workbench.welcomePage.experimentalOnboarding`, and its
+  onboarding service short-circuits on the supported `--skip-welcome` CLI
+  option. CodeFlow now passes that option and disables the experiment, sign-in
+  card, and install walkthroughs in its isolated profile.
+- The next live run opened the correct `css/login.css` document and verified
+  its first two characters, then lost foreground focus. The screenshot and run
+  show an installed Mermaid Preview change-notes tab and extension notification
+  taking focus, plus the Chat sign-in sidebar. Typing windows now use a
+  dedicated empty `--extensions-dir` (while retaining CodeFlow's development
+  companion), hide Chat's secondary sidebar, and hide its title-bar sign-in
+  control.
 - Found and fixed the VS Code launch/Popen path so normal and companion launches
   now both execute.
 - Changed the companion extension to activate immediately instead of waiting
@@ -36,7 +52,7 @@ automated-test coverage added. The latest live session did not complete.
 
 ## Automated validation
 
-- Full suite: 132 passed, 1 skipped.
+- Full suite: 135 passed, 1 skipped.
 - Focused bridge/VS Code tests: 23 passed.
 - Focused keyboard/worker/bridge tests passed before the latest bridge recovery
   additions.
@@ -50,7 +66,9 @@ automated-test coverage added. The latest live session did not complete.
 - Destination:
   `local destination folder`.
 - Existing source `admin/allowlist.php` was not modified.
-- Existing destination remained 0 bytes after the latest pre-character failure.
+- Latest destination retry opened `css/login.css`, verified the first two
+  characters, and stopped when another VS Code extension took focus; preserve
+  that partial destination for inspection.
 - Logs from the subsequent project run show `admin/dashboard.php` connected to
   bridge port 64661, opened the exact editor, typed and verified character 1,
   then timed out waiting for the next editor state. The bridge marked the socket
@@ -62,6 +80,11 @@ automated-test coverage added. The latest live session did not complete.
   confirmed in an actual VS Code typing session.
 - The new Intelephense setting has automated configuration coverage but has not
   yet been confirmed in an actual VS Code typing session.
+- The welcome-screen suppression settings have automated configuration
+  coverage but still need confirmation in an actual VS Code typing session.
+- The isolated extension directory and Chat/sidebar suppression have automated
+  launch/configuration coverage but still need confirmation in an actual VS
+  Code typing session.
 - A live retry was attempted after the changes, but desktop automation was
   interrupted by detected user input while selecting the Queue tab. No further
   UI actions were forced.
@@ -77,7 +100,8 @@ cannot prove real `SendInput` delivery or VS Code document receipt.
 1. Start CodeFlow with `start.bat`.
 2. Open Session History or scan the existing source folder.
 3. Restore only the intended existing source file in the queue.
-4. Choose Restart From Beginning for incomplete destinations.
+4. Use a new empty destination or explicitly choose Restart From Beginning for
+   an incomplete destination.
 5. Confirm the exact destination editor.
 6. Leave the isolated destination VS Code window foregrounded.
 7. Check the per-session `.bridge.log` if connection or state verification

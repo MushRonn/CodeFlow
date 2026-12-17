@@ -120,11 +120,29 @@ def test_typing_session_launches_with_editor_bridge_extension(tmp_path, monkeypa
         controller.open_destination(destination, workspace_file=workspace)
         profile_index = commands[0].index("--user-data-dir")
         assert Path(commands[0][profile_index + 1]) == workspace.with_suffix(".user-data")
+        extensions_index = commands[0].index("--extensions-dir")
+        assert Path(commands[0][extensions_index + 1]) == workspace.with_suffix(".extensions")
+        assert Path(commands[0][extensions_index + 1]).is_dir()
+        assert list(Path(commands[0][extensions_index + 1]).iterdir()) == []
+        profile_settings = json.loads(
+            (
+                workspace.with_suffix(".user-data")
+                / "User"
+                / "settings.json"
+            ).read_text(encoding="utf-8")
+        )
+        assert profile_settings["chat.welcomePage.signIn.enabled"] is False
+        assert profile_settings["chat.titleBar.signIn.enabled"] is False
+        assert profile_settings["workbench.startupEditor"] == "none"
+        assert profile_settings["workbench.welcomePage.experimentalOnboarding"] is False
+        assert profile_settings["workbench.welcomePage.walkthroughs.openOnInstall"] is False
+        assert profile_settings["workbench.secondarySideBar.defaultVisibility"] == "hidden"
         assert commands[0][1:profile_index] == [
             "--new-window",
             "--disable-workspace-trust",
+            "--skip-welcome",
         ]
-        assert commands[0][profile_index + 2:profile_index + 5] == [
+        assert commands[0][extensions_index + 2:extensions_index + 5] == [
             (
                 "--extensionDevelopmentPath="
                 + str(Path(__file__).resolve().parents[1] / "vscode_extension")
@@ -196,6 +214,12 @@ def test_typing_workspace_disables_editor_rewrites_and_restores_settings(
     assert document["settings"]["html.autoClosingTags"] is False
     assert document["settings"]["javascript.autoClosingTags"] is False
     assert document["settings"]["intelephense.shortOpenEchoAutoClose"] is False
+    assert document["settings"]["chat.welcomePage.signIn.enabled"] is False
+    assert document["settings"]["chat.titleBar.signIn.enabled"] is False
+    assert document["settings"]["workbench.startupEditor"] == "none"
+    assert document["settings"]["workbench.welcomePage.experimentalOnboarding"] is False
+    assert document["settings"]["workbench.welcomePage.walkthroughs.openOnInstall"] is False
+    assert document["settings"]["workbench.secondarySideBar.defaultVisibility"] == "hidden"
     assert document["settings"]["editor.formatOnType"] is False
     assert document["settings"]["[python]"]["editor.autoIndent"] == "none"
     assert document["settings"]["[php]"]["editor.autoClosingBrackets"] == "never"

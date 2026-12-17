@@ -311,7 +311,19 @@ class WindowsKeyboard:
             (0, codepoint, self._KEYEVENTF_UNICODE | self._KEYEVENTF_KEYUP),
         ])
 
+    def _require_bound_window_foreground(self) -> None:
+        foreground = self._user32.GetForegroundWindow()
+        if (
+            self._target_hwnd is None
+            or not foreground
+            or int(foreground) != self._target_hwnd
+        ):
+            raise FocusLostError(
+                "VS Code lost foreground focus immediately before keyboard input."
+            )
+
     def type_character(self, character: str) -> None:
+        self._require_bound_window_foreground()
         if character == "\n":
             self._press_key(self._VK_RETURN)
         else:
@@ -334,6 +346,7 @@ class WindowsKeyboard:
                 self._send_events(events)
 
     def press_shortcut(self, shortcut: str) -> None:
+        self._require_bound_window_foreground()
         keys = {
             "A": self._VK_A,
             "S": self._VK_S,
@@ -403,10 +416,37 @@ class TypingEngine:
         self._resume.set()
 
     def _check_active(self, destination: Path) -> None:
-        if self._stop.is_set():
-            logger.warning("Typing stopped by user before next character")
-            raise TypingError("Typing stopped by the user.")
-        if not self.keyboard.is_target_active(destination):
+        was_paused = False
+        while True:
+            if self._stop.is_set():
+                logger.warning("Typing stopped by user before next character")
+                raise TypingError("Typing stopped by the user.")
+            if not self._resume.wait(0.05):
+                was_paused = True
+                continue
+            if self._stop.is_set():
+                logger.warning("Typing stopped by user before next character")
+                raise TypingError("Typing stopped by the user.")
+            if self.keyboard.is_target_active(destination):
+                return
+
+            # A deliberate pause hides/shows CodeFlow, so focus may need a
+            # moment to return to VS Code after Resume. Ordinary focus loss
+            # still fails promptly and never sends another character.
+            grace = 1.0 if was_paused else 0.15
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                if self._stop.is_set():
+                    raise TypingError("Typing stopped by the user.")
+                if not self._resume.is_set():
+                    was_paused = True
+                    break
+                if self.keyboard.is_target_active(destination):
+                    return
+                self._stop.wait(0.01)
+            if not self._resume.is_set():
+                was_paused = True
+                continue
             logger.error("Target VS Code window lost focus: %s", destination)
             raise FocusLostError(
                 f"Typing stopped because VS Code lost focus or "
@@ -449,7 +489,9 @@ class TypingEngine:
             elif character in ",)]}":
                 factor += random.uniform(0.2, 0.8)
             return base * factor
-        factor = random.uniform(0.25, 0.7)
+        # Balanced mode varies around the selected WPM instead of running at
+        # roughly twice the configured speed (the estimate's nominal rate).
+        factor = random.uniform(0.8, 1.2)
         if character in ".!?":
             factor += 0.15
         return base * factor

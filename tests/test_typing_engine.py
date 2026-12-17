@@ -221,9 +221,61 @@ def test_focus_change_before_pause_click_does_not_fail_session(tmp_path):
     assert outcome == []
 
 
+def test_pause_during_document_verification_waits_for_resume(tmp_path):
+    keyboard = FakeKeyboard()
+    engine = TypingEngine(keyboard, mode=TypingMode.INSTANT)
+    verification_paused = threading.Event()
+    outcome: list[BaseException] = []
+
+    def verify_document(destination, expected_text, cancelled=None):
+        if expected_text == "a":
+            keyboard.active = False
+            engine.pause()
+            verification_paused.set()
+
+    engine.document_verifier = verify_document
+
+    def run():
+        try:
+            engine.type_text("ab", tmp_path / "main.py")
+        except BaseException as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert verification_paused.wait(timeout=1)
+    time.sleep(0.05)
+    assert thread.is_alive()
+    assert keyboard.characters == ["a"]
+    assert outcome == []
+
+    keyboard.active = True
+    engine.resume()
+    thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert keyboard.characters == ["a", "b"]
+    assert outcome == []
+
+
 def test_typing_rejects_nonpositive_speed():
     with pytest.raises(ValueError, match="positive"):
         TypingEngine(FakeKeyboard(), wpm=0)
+
+
+def test_balanced_mode_varies_around_configured_wpm(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "core.typing_engine.random.uniform",
+        lambda low, high: (low + high) / 2,
+    )
+    engine = TypingEngine(FakeKeyboard(), wpm=60, mode=TypingMode.BALANCED)
+    base = 12 / 60
+
+    assert engine._delay("a") == pytest.approx(base)
+    assert engine._delay(".") == pytest.approx(base * 1.15)
+    assert TypingEngine(
+        FakeKeyboard(), wpm=60, mode=TypingMode.INSTANT
+    )._delay("a") == 0
 
 
 def test_keyboard_injection_errors_are_not_suppressed(tmp_path):
@@ -319,6 +371,9 @@ def test_shortcut_is_submitted_as_one_ordered_press_release_batch():
         def __init__(self):
             self.events = []
 
+        def GetForegroundWindow(self):
+            return 123
+
         def SendInput(self, count, events, size):
             self.events = [
                 (event.ki.wVk, event.ki.dwFlags) for event in events
@@ -328,6 +383,7 @@ def test_shortcut_is_submitted_as_one_ordered_press_release_batch():
     keyboard = WindowsKeyboard.__new__(WindowsKeyboard)
     keyboard._input_type = _make_input_type()
     keyboard._user32 = FakeUser32()
+    keyboard._target_hwnd = 123
 
     keyboard.press_shortcut("A")
 
@@ -345,6 +401,9 @@ def test_unicode_character_press_and_release_are_one_batch():
             self.batch_counts = []
             self.events = []
 
+        def GetForegroundWindow(self):
+            return 123
+
         def SendInput(self, count, events, size):
             self.batch_counts.append(count)
             self.events = [
@@ -355,6 +414,7 @@ def test_unicode_character_press_and_release_are_one_batch():
     keyboard = WindowsKeyboard.__new__(WindowsKeyboard)
     keyboard._input_type = _make_input_type()
     keyboard._user32 = FakeUser32()
+    keyboard._target_hwnd = 123
 
     keyboard.type_character("#")
 
@@ -370,6 +430,9 @@ def test_partial_sendinput_failure_releases_keys_already_accepted():
         def __init__(self):
             self.calls = []
 
+        def GetForegroundWindow(self):
+            return 123
+
         def SendInput(self, count, events, size):
             self.calls.append(
                 [(event.ki.wVk, event.ki.dwFlags) for event in events]
@@ -379,6 +442,7 @@ def test_partial_sendinput_failure_releases_keys_already_accepted():
     keyboard = WindowsKeyboard.__new__(WindowsKeyboard)
     keyboard._input_type = _make_input_type()
     keyboard._user32 = FakeUser32()
+    keyboard._target_hwnd = 123
 
     with pytest.raises(TypingError, match="accepted 2 of 4"):
         keyboard.press_shortcut("A")
@@ -393,6 +457,23 @@ def test_partial_sendinput_failure_releases_keys_already_accepted():
         (keyboard._VK_A, keyboard._KEYEVENTF_KEYUP),
         (keyboard._VK_CONTROL, keyboard._KEYEVENTF_KEYUP),
     ]
+
+
+def test_keyboard_rechecks_bound_window_before_sending_input():
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 100
+
+        def SendInput(self, count, events, size):
+            raise AssertionError("Input must not be sent to another window.")
+
+    keyboard = WindowsKeyboard.__new__(WindowsKeyboard)
+    keyboard._input_type = _make_input_type()
+    keyboard._user32 = FakeUser32()
+    keyboard._target_hwnd = 200
+
+    with pytest.raises(FocusLostError, match="immediately before keyboard input"):
+        keyboard.type_character("x")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Win32 INPUT structure")

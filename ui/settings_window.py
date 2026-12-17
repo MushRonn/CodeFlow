@@ -62,7 +62,8 @@ class SettingsTab(QWidget):
         form.addRow("", self._hint("Folder names matched at any depth, ignoring case."))
         form.addRow("Typing speed:", self.wpm_spin)
         form.addRow("", self._hint(
-            "The same speed controls the typing engine. Estimates use 5 characters per word."
+            "Balanced mode varies around this speed; Realistic adds pauses and Instant has no intentional delay. "
+            "Estimates use 5 characters per word and exclude VS Code verification and save overhead."
         ))
         form.addRow("Typing mode:", self.mode_combo)
         form.addRow("", self.follow_cursor_check)
