@@ -47,6 +47,7 @@ _EDITOR_AUTOMATION_SETTINGS: dict[str, object] = {
     "editor.suggestOnTriggerCharacters": False,
     "editor.quickSuggestions": False,
     "editor.inlineSuggest.enabled": False,
+    "intelephense.shortOpenEchoAutoClose": False,
 }
 _EDITOR_TRACKING_SETTINGS: dict[str, object] = {
     "editor.wordWrap": "on",

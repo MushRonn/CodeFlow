@@ -195,6 +195,7 @@ def test_typing_workspace_disables_editor_rewrites_and_restores_settings(
     assert document["settings"]["editor.autoClosingQuotes"] == "never"
     assert document["settings"]["html.autoClosingTags"] is False
     assert document["settings"]["javascript.autoClosingTags"] is False
+    assert document["settings"]["intelephense.shortOpenEchoAutoClose"] is False
     assert document["settings"]["editor.formatOnType"] is False
     assert document["settings"]["[python]"]["editor.autoIndent"] == "none"
     assert document["settings"]["[php]"]["editor.autoClosingBrackets"] == "never"

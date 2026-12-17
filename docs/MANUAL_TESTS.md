@@ -27,7 +27,7 @@ Win32 input injection, global hotkey delivery, or Windows restart behavior.
 | 12 | At the per-file prompt, select Stop | No source text is typed; file is marked interrupted. |
 | 13 | Confirm a file, then keep focus outside its VS Code editor | Typing waits; it does not type into CodeFlow or another application. |
 | 14 | Confirm, then allow the new VS Code destination editor to become foreground | Characters appear one at a time; the clipboard is not changed by CodeFlow. |
-| 15 | Type nested Python/PHP/JavaScript, spaces, tabs, comments, blank lines, and consecutive newlines | Saved text matches source characters and indentation exactly; LF and CRLF are preserved. |
+| 15 | Type nested Python/PHP/JavaScript, including PHP `<?=` tags, spaces, tabs, comments, blank lines, and consecutive newlines | Saved text matches source characters and indentation exactly; PHP tools do not inject a closing tag; LF and CRLF are preserved. |
 | 16 | Switch focus to Notepad during typing | Typing stops before additional characters are sent and reports focus loss. |
 | 17 | Select Realistic, Balanced, and Instant modes at different WPM values | Realistic has the longest pauses, Balanced shorter pauses, Instant no intentional delays. |
 | 18 | Press F8 during a long file, then press F8 again | Typing pauses and resumes; progress remains accurate. |
