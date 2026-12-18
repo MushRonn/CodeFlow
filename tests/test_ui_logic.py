@@ -318,3 +318,81 @@ def test_confirm_destination_ignores_stale_worker_after_stop(window, monkeypatch
 
     assert worker.decisions == []
     assert window.isVisible()
+
+
+def test_prepare_handles_empty_selection_and_active_worker(window, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    info_calls = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: info_calls.append(args[2]))
+    window._on_prepare()
+    assert info_calls == ["Select at least one file first."]
+    assert window._prepare_thread is None
+
+    # Active typing thread blocks preparation safely.
+    sentinel = object()
+    window._typing_thread = sentinel
+    window._on_prepare()
+    assert window._prepare_thread is None
+    window._typing_thread = None
+
+
+def test_prepare_with_existing_destination_files_and_assets(app, window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from core.models import ConflictPolicy, FileStatus
+
+    src = make_sample_project(tmp_path / "p")
+    dst = tmp_path / "d"
+    dst.mkdir()
+    (dst / "main.py").write_text("existing", encoding="utf-8")
+    (dst / "assets").mkdir()
+    (dst / "assets" / "logo.png").write_bytes(b"old-png")
+
+    window.explorer.set_paths(str(src), str(dst))
+    window.explorer.assets_check.setChecked(True)
+    window._start_scan(str(src))
+    deadline = time.time() + 10
+    while window._thread is not None and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+
+    def choose_button(label_prefix: str):
+        def fake_exec(self):
+            btn = next(b for b in self.buttons() if b.text().startswith(label_prefix))
+            monkeypatch.setattr(QMessageBox, "clickedButton", lambda _s: btn)
+            return 0
+        return fake_exec
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: QMessageBox.StandardButton.Ok)
+
+    # First test cancelling at conflict dialog leaves queue empty.
+    monkeypatch.setattr(QMessageBox, "exec", choose_button("Cancel"))
+    window._on_prepare()
+    assert window._prepare_thread is None
+    assert window._queue == []
+
+    # Now test Skip Existing / Skip Existing Assets, then repeated preparation with Overwrite.
+    monkeypatch.setattr(QMessageBox, "exec", choose_button("Skip Existing"))
+    window._on_prepare()
+    deadline = time.time() + 10
+    while window._prepare_thread is not None and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    first_sid = window._session_id
+    assert first_sid is not None
+    main_item = next(i for i in window._queue if i.entry.relative_path.as_posix() == "main.py")
+    assert main_item.conflict_action is ConflictPolicy.SKIP
+    assert main_item.status is FileStatus.SKIPPED
+
+    monkeypatch.setattr(QMessageBox, "exec", choose_button("Overwrite Existing"))
+    window._on_prepare()
+    deadline = time.time() + 10
+    while window._prepare_thread is not None and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    assert window._session_id is not None
+    assert window._session_id != first_sid
+    main_item_2 = next(i for i in window._queue if i.entry.relative_path.as_posix() == "main.py")
+    assert main_item_2.conflict_action is ConflictPolicy.OVERWRITE
+    assert main_item_2.status is FileStatus.PENDING

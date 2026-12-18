@@ -241,8 +241,6 @@ class MainWindow(QMainWindow):
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(skip)
         box.exec()
-        if self._typing_worker is not worker:
-            return
         clicked = box.clickedButton()
         if clicked is skip:
             return ConflictPolicy.SKIP
@@ -277,8 +275,6 @@ class MainWindow(QMainWindow):
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(skip)
         box.exec()
-        if self._typing_worker is not worker:
-            return
         clicked = box.clickedButton()
         if clicked is skip:
             return ConflictPolicy.SKIP
@@ -644,8 +640,6 @@ class MainWindow(QMainWindow):
         cancel_button = box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(resume_button or restart_button)
         box.exec()
-        if self._typing_worker is not worker:
-            return
         clicked = box.clickedButton()
         if clicked is cancel_button or clicked not in {resume_button, restart_button}:
             return
