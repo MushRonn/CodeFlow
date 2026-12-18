@@ -386,6 +386,7 @@ class TypingWorker(QObject):
         finished_success = False
         finished_message = ""
         destination_confirmed = False
+        prepared_any_file = False
         try:
             self._report_stage("worker_started", f"session {self.session_id}")
             records = {
@@ -401,6 +402,12 @@ class TypingWorker(QObject):
                     raise KeyError(f"Missing session record for {item.entry.relative_path}")
                 if item.status is not FileStatus.PENDING:
                     continue
+                if prepared_any_file:
+                    self._set_automation_state(
+                        AutomationState.PREPARING_NEXT_FILE,
+                        f"Preparing next file: {item.entry.relative_path.as_posix()}",
+                    )
+                prepared_any_file = True
                 validation = validate_directories(
                     self.source_root, self.destination_root
                 )
@@ -702,7 +709,10 @@ class TypingWorker(QObject):
                             AutomationState.INSPECTING_FILE,
                             f"Inspecting: {target_file.name}",
                         )
-                        move_mouse_to_explorer(get_hwnd, self._cancelled.is_set)
+                        if self.settings.inspection_mouse_navigation:
+                            move_mouse_to_explorer(
+                                get_hwnd, self._cancelled.is_set
+                            )
                         self.vscode.open_and_restore_editor(
                             target_file,
                             line=0,
@@ -738,6 +748,7 @@ class TypingWorker(QObject):
                         ctx.expected_normalized_prefix,
                         cancelled=self._cancelled.is_set,
                     )
+                    self._active_top_line = None
                     self._set_automation_state(
                         AutomationState.TYPING,
                         f"Typing: {item.entry.relative_path.name}",
@@ -750,6 +761,10 @@ class TypingWorker(QObject):
                 )
                 if not self._is_hardware_ready():
                     self._on_hardware_disconnected()
+                self._set_automation_state(
+                    AutomationState.READY,
+                    f"Ready to type: {item.entry.relative_path.name}",
+                )
                 self._set_automation_state(
                     AutomationState.TYPING,
                     f"Typing: {item.entry.relative_path.name}",
@@ -797,6 +812,10 @@ class TypingWorker(QObject):
             self.session_store.set_session_status(self.session_id, session_status)
             finished_success = True
             finished_message = session_status
+            if session_status == "completed":
+                self._set_automation_state(
+                    AutomationState.COMPLETED, "Queue completed"
+                )
         except Exception as exc:
             active_path = (
                 active_item.entry.relative_path.as_posix()
@@ -809,6 +828,10 @@ class TypingWorker(QObject):
                 active_path,
                 active_checkpoint_chars,
                 exc,
+            )
+            self._set_automation_state(
+                AutomationState.ERROR,
+                f"{active_path}: {exc}",
             )
             self._report_stage(
                 "typing_failed",

@@ -41,6 +41,7 @@ class Settings:
     inspection_file_count: int = 1
     inspection_duration_sec: float = 2.0
     inspection_related_only: bool = True
+    inspection_mouse_navigation: bool = True
 
     @classmethod
     def load(cls, path: Path = SETTINGS_PATH) -> "Settings":

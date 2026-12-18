@@ -154,6 +154,12 @@ def move_mouse_to_explorer(
         _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetWindowRect.argtypes = (ctypes.c_void_p, ctypes.POINTER(RECT))
+    user32.GetWindowRect.restype = ctypes.c_int
+    user32.GetCursorPos.argtypes = (ctypes.POINTER(POINT),)
+    user32.GetCursorPos.restype = ctypes.c_int
+    user32.SetCursorPos.argtypes = (ctypes.c_int, ctypes.c_int)
+    user32.SetCursorPos.restype = ctypes.c_int
     rect = RECT()
     if not user32.GetWindowRect(ctypes.c_void_p(target_hwnd), ctypes.byref(rect)):
         return False

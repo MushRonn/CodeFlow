@@ -163,6 +163,7 @@ def _setup_multi_file_worker(
     keyboard_monitor: KeyboardMonitor | None = None,
     on_char_hook=None,
     on_inspect_hook=None,
+    on_open_hook=None,
 ):
     monkeypatch.setattr(
         "core.vscode.TYPING_WORKSPACE_ROOT", tmp_path / "typing-workspaces"
@@ -208,6 +209,8 @@ def _setup_multi_file_worker(
             kb.cursors[destination] = (line, character)
         if top_line is not None:
             kb.top_lines[destination] = top_line
+        if on_open_hook is not None:
+            on_open_hook(destination, line, character, top_line)
         if on_inspect_hook is not None:
             on_inspect_hook(destination)
 
@@ -423,6 +426,100 @@ def test_multi_file_queue_with_inspection_and_keyboard_reconnect(tmp_path, monke
     assert AutomationState.PAUSED_DISCONNECTED.value in state_names
     assert AutomationState.INSPECTING_FILE.value in state_names
     assert AutomationState.RETURNING_TO_ORIGINAL.value in state_names
+    assert AutomationState.READY.value in state_names
+    assert AutomationState.PREPARING_NEXT_FILE.value in state_names
+    assert AutomationState.COMPLETED.value in state_names
     assert "style.css" in inspected_files
     assert "app.js" in inspected_files
     assert "index.html" in inspected_files
+
+
+def test_inspection_restores_typing_offset_and_leaves_inspected_files_unchanged(
+    tmp_path, monkeypatch
+):
+    files = {
+        "css/style.css": "body { color: #fff; }\n",
+        "index.html": (
+            '<link rel="stylesheet" href="css/style.css">\n'
+            "<p>tail</p>\n"
+        ),
+    }
+    settings = Settings(
+        estimate_wpm=150,
+        typing_mode=TypingMode.INSTANT.value,
+        inspection_enabled=True,
+        inspection_min_chars=20,
+        inspection_max_chars=20,
+        inspection_file_count=1,
+        inspection_duration_sec=0.01,
+        inspection_related_only=True,
+    )
+    open_calls: list[tuple[str, int | None, int | None, int | None]] = []
+    inspected_snapshots: dict[str, str] = {}
+
+    def on_open(dest: Path, line, character, top_line) -> None:
+        open_calls.append((dest.name, line, character, top_line))
+
+    def on_inspect(dest: Path) -> None:
+        if dest.name == "style.css":
+            inspected_snapshots[dest.name] = (tmp_path / "dst" / "css" / "style.css").read_text(
+                encoding="utf-8"
+            )
+
+    worker, queue, dst, kb, states, results = _setup_multi_file_worker(
+        tmp_path,
+        monkeypatch,
+        files,
+        settings,
+        on_inspect_hook=on_inspect,
+        on_open_hook=on_open,
+    )
+    worker.run()
+
+    assert results == [(True, "completed")]
+    for rel, expected in files.items():
+        assert (dst / rel).read_text(encoding="utf-8", newline="") == expected
+    assert inspected_snapshots == {"style.css": files["css/style.css"]}
+    returns = [call for call in open_calls if call[0] == "index.html"]
+    assert returns
+    prefix = files["index.html"][:40]
+    expected_line = prefix.count("\n")
+    expected_character = 40 - prefix.rfind("\n") - 1
+    assert returns[-1][1:] == (expected_line, expected_character, 0)
+    assert kb.cursors[dst / "index.html"] == (expected_line, expected_character)
+
+
+@pytest.mark.parametrize("mouse_enabled", [True, False])
+def test_inspection_mouse_navigation_can_be_disabled(
+    tmp_path, monkeypatch, mouse_enabled
+):
+    moves: list[int] = []
+    monkeypatch.setattr(
+        "ui.workers.move_mouse_to_explorer",
+        lambda hwnd, stop_check=None: moves.append(1) or True,
+    )
+    files = {
+        "css/style.css": "body {}\n",
+        "index.html": (
+            '<link rel="stylesheet" href="css/style.css">\n'
+            "<p>tail</p>\n"
+        ),
+    }
+    settings = Settings(
+        estimate_wpm=150,
+        typing_mode=TypingMode.INSTANT.value,
+        inspection_enabled=True,
+        inspection_min_chars=20,
+        inspection_max_chars=20,
+        inspection_file_count=1,
+        inspection_duration_sec=0.01,
+        inspection_related_only=True,
+        inspection_mouse_navigation=mouse_enabled,
+    )
+    worker, queue, dst, kb, states, results = _setup_multi_file_worker(
+        tmp_path, monkeypatch, files, settings
+    )
+    worker.run()
+
+    assert results == [(True, "completed")]
+    assert bool(moves) is mouse_enabled

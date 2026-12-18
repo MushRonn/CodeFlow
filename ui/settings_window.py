@@ -89,6 +89,9 @@ class SettingsTab(QWidget):
         self.inspection_related_check = QCheckBox(
             "Restrict inspection to related project files"
         )
+        self.inspection_mouse_check = QCheckBox(
+            "Move the mouse to the VS Code Explorer during inspection"
+        )
 
         form = QFormLayout()
         form.addRow("Supported extensions:", self.extensions_edit)
@@ -147,6 +150,7 @@ class SettingsTab(QWidget):
         insp_range.addWidget(self.inspection_duration_spin)
         form.addRow("Inspection cycle:", insp_range)
         form.addRow("", self.inspection_related_check)
+        form.addRow("", self.inspection_mouse_check)
 
         save = QPushButton("Save Settings")
         save.setObjectName("primary")
@@ -177,6 +181,7 @@ class SettingsTab(QWidget):
         self.enroll_keyboard_btn.clicked.connect(self._enroll_selected_keyboard)
         self.clear_keyboards_btn.clicked.connect(self._clear_enrolled_keyboards)
         self.load(settings)
+        self.refresh_keyboards()
 
     @staticmethod
     def _hint(text: str) -> QLabel:
@@ -209,6 +214,7 @@ class SettingsTab(QWidget):
         self.inspection_count_spin.setValue(settings.inspection_file_count)
         self.inspection_duration_spin.setValue(settings.inspection_duration_sec)
         self.inspection_related_check.setChecked(settings.inspection_related_only)
+        self.inspection_mouse_check.setChecked(settings.inspection_mouse_navigation)
 
     def _save(self) -> None:
         extensions = sorted(normalize_extensions(_split(self.extensions_edit.toPlainText())))
@@ -244,6 +250,7 @@ class SettingsTab(QWidget):
             inspection_file_count=self.inspection_count_spin.value(),
             inspection_duration_sec=self.inspection_duration_spin.value(),
             inspection_related_only=self.inspection_related_check.isChecked(),
+            inspection_mouse_navigation=self.inspection_mouse_check.isChecked(),
         )
         self._settings = updated
         self.ollama_url_edit.setText(ollama_url)
@@ -270,6 +277,7 @@ class SettingsTab(QWidget):
             inspection_file_count=defaults.inspection_file_count,
             inspection_duration_sec=defaults.inspection_duration_sec,
             inspection_related_only=defaults.inspection_related_only,
+            inspection_mouse_navigation=defaults.inspection_mouse_navigation,
         ))
 
     def refresh_keyboards(self) -> None:
