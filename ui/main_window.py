@@ -535,7 +535,12 @@ class MainWindow(QMainWindow):
             self.queue_tab.set_idle(f"Session {message}")
         else:
             self._set_status("Typing stopped with an error")
-            QMessageBox.critical(self, "Typing stopped", message)
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Critical)
+            box.setWindowTitle("Typing stopped")
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText(message)
+            box.exec()
 
     def _cleanup_typing(self) -> None:
         if self._hotkeys_enabled:
