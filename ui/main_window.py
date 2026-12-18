@@ -241,6 +241,8 @@ class MainWindow(QMainWindow):
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(skip)
         box.exec()
+        if self._typing_worker is not worker:
+            return
         clicked = box.clickedButton()
         if clicked is skip:
             return ConflictPolicy.SKIP
@@ -275,6 +277,8 @@ class MainWindow(QMainWindow):
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(skip)
         box.exec()
+        if self._typing_worker is not worker:
+            return
         clicked = box.clickedButton()
         if clicked is skip:
             return ConflictPolicy.SKIP
@@ -496,6 +500,8 @@ class MainWindow(QMainWindow):
         stop_button = box.addButton("Stop session", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(stop_button)
         box.exec()
+        if self._typing_worker is not worker:
+            return
         clicked = box.clickedButton()
         if clicked is type_button:
             if self.queue_tab.is_paused:
@@ -633,6 +639,8 @@ class MainWindow(QMainWindow):
         cancel_button = box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(resume_button or restart_button)
         box.exec()
+        if self._typing_worker is not worker:
+            return
         clicked = box.clickedButton()
         if clicked is cancel_button or clicked not in {resume_button, restart_button}:
             return
@@ -797,6 +805,11 @@ class MainWindow(QMainWindow):
         self._session_destination_root = Path(session.destination_root)
         self._resume_session_id = None
         self.queue_tab.set_queue(restored, self.settings.estimate_wpm)
+        for item in restored:
+            self.explorer.tree.update_status(
+                item.entry.relative_path,
+                item.status.value.replace("_", " ").title(),
+            )
         self.tabs.setCurrentWidget(self.queue_tab)
         self._set_status("Session restored. Review the queue and start or retry files.")
 

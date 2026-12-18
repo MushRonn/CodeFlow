@@ -54,7 +54,7 @@ class Settings:
                 continue
             value = raw[item.name]
             expected = type(getattr(defaults, item.name))
-            if not isinstance(value, expected):
+            if (expected is int and isinstance(value, bool)) or not isinstance(value, expected):
                 continue
             if expected is list and not all(isinstance(v, str) for v in value):
                 continue

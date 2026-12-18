@@ -47,3 +47,9 @@ def test_invalid_typing_mode_falls_back_to_balanced(tmp_path):
     path = tmp_path / "s.json"
     path.write_text(json.dumps({"typing_mode": "unrecognized"}))
     assert Settings.load(path).typing_mode == "Balanced"
+
+
+def test_bool_is_ignored_for_integer_wpm(tmp_path):
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"estimate_wpm": True}))
+    assert Settings.load(path).estimate_wpm == Settings().estimate_wpm

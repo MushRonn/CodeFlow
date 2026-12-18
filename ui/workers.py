@@ -57,15 +57,6 @@ class ScanWorker(QObject):
     def cancel(self) -> None:
         self._cancelled = True
 
-    @staticmethod
-    def _matches_existing_destination(destination: Path, expected_text: str) -> bool:
-        if not destination.is_file() or destination.is_symlink():
-            return False
-        try:
-            return destination.read_bytes().decode("utf-8-sig") == expected_text
-        except (OSError, UnicodeError):
-            return False
-
     @Slot()
     def run(self) -> None:
         try:
@@ -649,15 +640,6 @@ class AnalysisWorker(QObject):
         self.encoding = encoding or "utf-8"
         self.ollama_url = ollama_url
         self.model = model
-
-    @staticmethod
-    def _matches_existing_destination(destination: Path, expected_text: str) -> bool:
-        if not destination.is_file() or destination.is_symlink():
-            return False
-        try:
-            return destination.read_bytes().decode("utf-8-sig") == expected_text
-        except (OSError, UnicodeError):
-            return False
 
     @Slot()
     def run(self) -> None:

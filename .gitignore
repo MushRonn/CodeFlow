@@ -9,5 +9,6 @@ __pycache__/
 logs/*
 !logs/.gitkeep
 database/*.sqlite3
+database/*.sqlite3-*
 config/settings.json
 config/typing_workspaces/

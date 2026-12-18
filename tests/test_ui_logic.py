@@ -269,3 +269,52 @@ def test_settings_tab_rejects_nonlocal_ollama_url_on_save(window, monkeypatch):
 
     assert warnings
     assert saved == []
+
+
+def test_restore_session_queue_updates_explorer_tree_statuses(window, tmp_path):
+    from core.models import FileStatus, QueueItem
+
+    src = tmp_path / "src"
+    src.mkdir()
+    f = src / "a.py"
+    f.write_text("x = 1\n", encoding="utf-8")
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    result = scan_project(src)
+    window.explorer.set_scan_result(result, 30)
+    item = QueueItem(result.entries[0], dst / "a.py", status=FileStatus.PENDING)
+    sid = window.session_store.create_session(src, dst, [item])
+    window.session_store.update_file(sid, "a.py", FileStatus.COMPLETED, typed_chars=6)
+
+    window._restore_session_queue(sid, result)
+    assert find_item(window.explorer.tree, "a.py").text(4) == "Completed"
+
+
+def test_confirm_destination_ignores_stale_worker_after_stop(window, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    class FakeWorker:
+        def __init__(self):
+            self.decisions = []
+
+        def answer_destination(self, decision: str) -> None:
+            self.decisions.append(decision)
+
+    worker = FakeWorker()
+    window._typing_worker = worker
+    window.show()
+
+    def fake_exec(self):
+        # Simulate typing worker stopping/cleaning up while modal dialog is open.
+        window._typing_worker = None
+        target_btn = next(
+            btn for btn in self.buttons() if btn.text() == "Type into this file"
+        )
+        monkeypatch.setattr(QMessageBox, "clickedButton", lambda _self: target_btn)
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+    window._confirm_destination("C:\\dst\\a.py")
+
+    assert worker.decisions == []
+    assert window.isVisible()

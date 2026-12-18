@@ -167,6 +167,11 @@ function activate(context) {
             socket.destroy();
             return;
         }
+        if (!message || typeof message !== "object") {
+            log("Rejected a non-object bridge message.");
+            socket.destroy();
+            return;
+        }
         if (message.type === "shutdown" && message.token === token) {
             send({ type: "shutdownAck", token });
             disposed = true;
