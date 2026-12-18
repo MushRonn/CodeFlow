@@ -13,6 +13,12 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QInputDialog, QMainWindow, QMessageBox, QTabWidget
 
 from core.hotkeys import GlobalHotkeys
+from core.keyboard_monitor import (
+    KeyboardConnectionState,
+    KeyboardDevice,
+    KeyboardMonitor,
+    KeyboardMonitorStatus,
+)
 from core.file_manager import (
     DestinationError,
     PrepareReport,
@@ -101,9 +107,41 @@ class MainWindow(QMainWindow):
         self.hotkeys.triggered.connect(self._on_hotkey)
         self.hotkeys.failed.connect(self.statusBar().showMessage)
         self._hotkeys_enabled = enable_hotkeys and self.hotkeys.start()
+
+        self.keyboard_monitor = KeyboardMonitor()
+        self.keyboard_monitor.status_changed.connect(self._on_keyboard_status_changed)
+        self._sync_keyboard_monitor()
         self._refresh_dashboard()
 
     # ----- helpers ------------------------------------------------------
+
+    def _sync_keyboard_monitor(self) -> None:
+        enrolled = [
+            KeyboardDevice.from_dict(item)
+            for item in self.settings.enrolled_keyboards
+            if isinstance(item, dict)
+        ]
+        self.keyboard_monitor.configure(
+            self.settings.keyboard_association_enabled, enrolled
+        )
+        if self.settings.keyboard_association_enabled:
+            self.keyboard_monitor.start()
+        else:
+            self.keyboard_monitor.stop()
+        self._on_keyboard_status_changed(self.keyboard_monitor.status)
+
+    def _on_keyboard_status_changed(self, status: KeyboardMonitorStatus) -> None:
+        if not self.settings.keyboard_association_enabled:
+            self.queue_tab.set_keyboard_status("Keyboard: Association off")
+            return
+        labels = {
+            KeyboardConnectionState.CONNECTED: status.message or "Keyboard connected",
+            KeyboardConnectionState.DISCONNECTED: status.message or "Keyboard disconnected",
+            KeyboardConnectionState.RECONNECTING: status.message or "Keyboard reconnecting...",
+            KeyboardConnectionState.UNKNOWN: status.message or "Keyboard unknown",
+            KeyboardConnectionState.DEVICE_ERROR: status.message or "Keyboard device error",
+        }
+        self.queue_tab.set_keyboard_status(labels.get(status.state, status.message))
 
     def _set_status(self, text: str) -> None:
         self._status = text
@@ -149,6 +187,7 @@ class MainWindow(QMainWindow):
             copy_assets=self.explorer.assets_check.isChecked(),
         )
         self._persist()
+        self._sync_keyboard_monitor()
         self.explorer.tree.set_wpm(updated.estimate_wpm)
         if self._queue:
             self.queue_tab.set_queue(self._queue, updated.estimate_wpm)
@@ -433,6 +472,13 @@ class MainWindow(QMainWindow):
             logger.info("Start Typing ignored: no pending text files")
             QMessageBox.information(self, "Typing", "There are no pending text files to type.")
             return
+        if self.settings.keyboard_association_enabled and not self.keyboard_monitor.is_ready_for_typing():
+            QMessageBox.warning(
+                self,
+                "Physical keyboard required",
+                self.keyboard_monitor.status.message,
+            )
+            return
         source_root = self._session_source_root or Path(self.explorer.source_dir())
         destination_root = self._session_destination_root or Path(self.explorer.destination_dir())
         logger.info("Start Typing accepted for session %s", self._session_id)
@@ -453,12 +499,14 @@ class MainWindow(QMainWindow):
             source_root,
             destination_root,
             keyboard,
+            keyboard_monitor=self.keyboard_monitor,
         )
         self._typing_worker.moveToThread(self._typing_thread)
         self._typing_thread.started.connect(self._typing_worker.run)
         self._typing_worker.progress.connect(self.queue_tab.set_progress)
         self._typing_worker.current_file.connect(self._on_typing_current_file)
         self._typing_worker.diagnostic_status.connect(self._on_typing_diagnostic)
+        self._typing_worker.activity_changed.connect(self._on_typing_activity)
         self._typing_worker.destination_requested.connect(self._confirm_destination)
         self._typing_worker.finished.connect(self._on_typing_finished)
         self._typing_worker.finished.connect(self._typing_thread.quit)
@@ -516,6 +564,9 @@ class MainWindow(QMainWindow):
 
     def _on_typing_diagnostic(self, message: str) -> None:
         self._set_status(message)
+
+    def _on_typing_activity(self, _state: str, detail: str) -> None:
+        self.queue_tab.set_activity(detail)
 
     def _on_typing_finished(self, success: bool, message: str) -> None:
         for item in self._queue:
@@ -935,4 +986,5 @@ class MainWindow(QMainWindow):
                 return
         if self._hotkeys_enabled:
             self.hotkeys.stop()
+        self.keyboard_monitor.stop()
         super().closeEvent(event)

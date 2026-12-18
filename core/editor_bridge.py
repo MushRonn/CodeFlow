@@ -25,6 +25,7 @@ class EditorState:
     path: str | None
     text: str
     cursor_offset: int | None
+    top_line: int | None = None
 
 
 class VSCodeEditorBridge:
@@ -270,19 +271,33 @@ class VSCodeEditorBridge:
             raise EditorBridgeError(
                 "VS Code bridge returned an invalid caret position."
             )
-        return EditorState(path_value, text_value, cursor_value)
+        top_line_value = response.get("topLine")
+        if top_line_value is not None and (
+            not isinstance(top_line_value, int) or top_line_value < 0
+        ):
+            top_line_value = None
+        return EditorState(path_value, text_value, cursor_value, top_line_value)
 
     def open_document(
         self,
         destination: Path,
         timeout: float = 2.0,
         cancelled: Callable[[], bool] | None = None,
+        line: int | None = None,
+        character: int | None = None,
+        top_line: int | None = None,
     ) -> None:
+        extra: dict[str, object] = {"path": str(destination.resolve())}
+        if line is not None and character is not None:
+            extra["line"] = line
+            extra["character"] = character
+        if top_line is not None:
+            extra["topLine"] = top_line
         self._send_request(
             "open",
             timeout=timeout,
             cancelled=cancelled,
-            path=str(destination.resolve()),
+            **extra,
         )
 
     def _drop_connection(self, connection: socket.socket) -> None:

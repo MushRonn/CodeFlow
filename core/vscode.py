@@ -115,6 +115,8 @@ def _prune_old_workspace_artifacts(
     clean_workspaces.sort(key=lambda item: item.stat().st_mtime, reverse=True)
     for stale in clean_workspaces[MAX_RETAINED_WORKSPACES:]:
         stale.with_suffix(".bridge.log").unlink(missing_ok=True)
+        _remove_tree(stale.with_suffix(".user-data"))
+        _remove_tree(stale.with_suffix(".extensions"))
         stale.unlink(missing_ok=True)
 
 
@@ -529,6 +531,43 @@ class VSCodeController:
             )
         except EditorBridgeError as exc:
             raise VSCodeError(str(exc)) from exc
+
+    def get_editor_state(
+        self,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> object | None:
+        if self._editor_bridge is None:
+            return None
+        try:
+            return self._editor_bridge.get_state(cancelled=cancelled)
+        except (EditorBridgeError, OSError, TimeoutError):
+            return None
+
+    def open_and_restore_editor(
+        self,
+        destination: Path,
+        line: int | None = None,
+        character: int | None = None,
+        top_line: int | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        if self._editor_bridge is None:
+            raise VSCodeError("The VS Code editor bridge is not active.")
+        try:
+            self._editor_bridge.open_document(
+                destination,
+                timeout=min(5.0, self.activation_timeout),
+                cancelled=cancelled,
+                line=line,
+                character=character,
+                top_line=top_line,
+            )
+            self._editor_bridge.wait_for_editor(
+                destination, self.activation_timeout, cancelled
+            )
+        except EditorBridgeError as exc:
+            raise VSCodeError(str(exc)) from exc
+        self.wait_for_active(destination, self.activation_timeout, cancelled)
 
     def wait_for_active(
         self,

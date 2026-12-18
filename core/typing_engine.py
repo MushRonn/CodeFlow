@@ -412,6 +412,9 @@ class TypingEngine:
         document_verifier: (
             Callable[[Path, str, Callable[[], bool] | None], None] | None
         ) = None,
+        hardware_ready: Callable[[], bool] | None = None,
+        on_hardware_disconnected: Callable[[], None] | None = None,
+        on_safe_boundary: Callable[[int, str, int, int], None] | None = None,
     ) -> None:
         if wpm < 1:
             raise ValueError("WPM must be positive.")
@@ -425,6 +428,9 @@ class TypingEngine:
         self.checkpoint_interval = checkpoint_interval
         self.diagnostic = diagnostic
         self.document_verifier = document_verifier
+        self.hardware_ready = hardware_ready
+        self.on_hardware_disconnected = on_hardware_disconnected
+        self.on_safe_boundary = on_safe_boundary
         self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume.set()
@@ -444,7 +450,9 @@ class TypingEngine:
         self._stop.set()
         self._resume.set()
 
-    def _check_active(self, destination: Path) -> None:
+    def _check_active(
+        self, destination: Path, check_hardware: bool = True
+    ) -> None:
         was_paused = self._paused_since_active
         while True:
             if self._stop.is_set():
@@ -456,6 +464,16 @@ class TypingEngine:
             if self._stop.is_set():
                 logger.warning("Typing stopped by user before next character")
                 raise TypingError("Typing stopped by the user.")
+            if (
+                check_hardware
+                and self.hardware_ready is not None
+                and not self.hardware_ready()
+            ):
+                if self.on_hardware_disconnected is not None:
+                    self.on_hardware_disconnected()
+                    was_paused = True
+                    continue
+                raise TypingError("Configured physical keyboard is disconnected.")
             if self.keyboard.is_target_active(destination):
                 if self._resume.is_set():
                     self._paused_since_active = False
@@ -497,7 +515,9 @@ class TypingEngine:
                 raise TypingError("Typing stopped by the user.")
             if not self._resume.wait(0.05):
                 continue
-            self._check_active(destination)
+            # Hardware enumeration is comparatively expensive; the caller checks
+            # it once immediately before every character.
+            self._check_active(destination, check_hardware=False)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
@@ -600,7 +620,7 @@ class TypingEngine:
                         normalized[:typed],
                         self._stop.is_set,
                     )
-                    self._check_active(destination)
+                    self._check_active(destination, check_hardware=False)
                     document_verified = typed
                     if (
                         typed == resume_from + 1
@@ -648,7 +668,7 @@ class TypingEngine:
                     )
                     and typed < total
                 ):
-                    self._check_active(destination)
+                    self._check_active(destination, check_hardware=False)
                     logger.info(
                         "Typing checkpoint requested at character %d/%d for %s",
                         typed,
@@ -663,6 +683,8 @@ class TypingEngine:
                     column = 1
                 else:
                     column += 1
+                if self.on_safe_boundary is not None and typed < total:
+                    self.on_safe_boundary(typed, normalized[:typed], line, column)
         except Exception:
             logger.exception(
                 "Typing loop terminated for %s after Windows accepted character "

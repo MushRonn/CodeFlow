@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import hashlib
 import os
+import random
 import sqlite3
 import threading
 import time
@@ -21,13 +22,21 @@ from core.file_manager import (
     safe_destination_path,
     validate_directories,
 )
-from core.models import ConflictPolicy, FileStatus, QueueItem, ScanEntry
+from core.keyboard_monitor import KeyboardConnectionState, KeyboardMonitor
+from core.models import ConflictPolicy, FileKind, FileStatus, QueueItem, ScanEntry
+from core.navigation import (
+    AutomationState,
+    SavedTypingContext,
+    move_mouse_to_explorer,
+    select_related_files,
+)
 from core.scanner import detect_line_ending, scan_project
 from core.settings import Settings
 from core.typing_engine import (
     KeyboardBackend,
     TypingCheckpoint,
     TypingEngine,
+    TypingError,
     TypingMode,
     TypingResult,
 )
@@ -80,6 +89,7 @@ class TypingWorker(QObject):
     progress = Signal(object)
     current_file = Signal(str)
     diagnostic_status = Signal(str)
+    activity_changed = Signal(str, str)
     destination_requested = Signal(str)
     finished = Signal(bool, str)
 
@@ -92,6 +102,7 @@ class TypingWorker(QObject):
         source_root: Path,
         destination_root: Path,
         keyboard: KeyboardBackend,
+        keyboard_monitor: KeyboardMonitor | None = None,
     ) -> None:
         super().__init__()
         self.queue = queue
@@ -100,9 +111,18 @@ class TypingWorker(QObject):
         self.session_store = session_store
         self.source_root = source_root.resolve()
         self.destination_root = destination_root.resolve()
+        self.keyboard = keyboard
+        self.keyboard_monitor = keyboard_monitor
         self._confirmation = threading.Event()
         self._decision: str | None = None
         self._cancelled = threading.Event()
+        self._active_destination: Path | None = None
+        self._active_expected_prefix: str | None = None
+        self._active_label: str = ""
+        self._active_line: int | None = None
+        self._active_col: int | None = None
+        self._active_top_line: int | None = None
+        self._next_inspection_chars: int | None = None
         self.vscode = VSCodeController(keyboard, settings.code_executable)
         self.engine = TypingEngine(
             keyboard,
@@ -110,8 +130,76 @@ class TypingWorker(QObject):
             mode=TypingMode(settings.typing_mode),
             progress=self.progress.emit,
             diagnostic=self._typing_diagnostic,
-            document_verifier=self.vscode.verify_editor_document,
+            document_verifier=self._verify_and_track_document,
+            hardware_ready=self._is_hardware_ready,
+            on_hardware_disconnected=self._on_hardware_disconnected,
         )
+
+    def _set_automation_state(self, state: AutomationState, detail: str) -> None:
+        self.activity_changed.emit(state.value, detail)
+        self._report_stage(state.value, detail)
+
+    def _verify_and_track_document(
+        self,
+        destination: Path,
+        expected_text: str,
+        cancelled=None,
+    ) -> None:
+        self.vscode.verify_editor_document(destination, expected_text, cancelled)
+        self._active_expected_prefix = expected_text
+
+    def _is_hardware_ready(self) -> bool:
+        if not self.settings.keyboard_association_enabled or self.keyboard_monitor is None:
+            return True
+        return self.keyboard_monitor.is_ready_for_typing()
+
+    def _on_hardware_disconnected(self) -> None:
+        if self.keyboard_monitor is None:
+            raise TypingError("Configured physical keyboard is disconnected.")
+        self._set_automation_state(
+            AutomationState.PAUSED_DISCONNECTED,
+            "Keyboard disconnected — typing paused",
+        )
+        while not self._cancelled.is_set():
+            status = self.keyboard_monitor.check_now()
+            if status.state is KeyboardConnectionState.CONNECTED:
+                if self._active_destination is not None and self._active_expected_prefix is not None:
+                    self._set_automation_state(
+                        AutomationState.DOCUMENT_VALIDATION,
+                        f"Validating: {self._active_label or self._active_destination.name}",
+                    )
+                    # The active editor may be an inspected related file rather
+                    # than the destination. Reopen and restore the exact caret
+                    # position before verifying the destination document.
+                    if self._active_line is not None and self._active_col is not None:
+                        self.vscode.open_and_restore_editor(
+                            self._active_destination,
+                            line=self._active_line - 1,
+                            character=self._active_col - 1,
+                            top_line=self._active_top_line,
+                            cancelled=self._cancelled.is_set,
+                        )
+                    else:
+                        self.vscode.wait_for_active(
+                            self._active_destination, 10.0, self._cancelled.is_set
+                        )
+                    self.vscode.verify_editor_document(
+                        self._active_destination,
+                        self._active_expected_prefix,
+                        cancelled=self._cancelled.is_set,
+                    )
+                self._set_automation_state(
+                    AutomationState.TYPING,
+                    f"Resuming typing: {self._active_label}" if self._active_label else "Resuming typing",
+                )
+                return
+            if status.state is KeyboardConnectionState.RECONNECTING:
+                self._set_automation_state(
+                    AutomationState.RECONNECTING,
+                    "Keyboard reconnecting...",
+                )
+            self._cancelled.wait(0.1)
+        raise TypingError("Typing stopped by the user while keyboard was disconnected.")
 
     def _report_stage(self, stage: str, details: str = "") -> None:
         message = f"{stage}: {details}" if details else stage
@@ -182,6 +270,8 @@ class TypingWorker(QObject):
                 f"Source changed after scanning: {item.entry.relative_path}. "
                 "Rescan the project before typing."
             )
+        if item.entry.kind is FileKind.EMPTY:
+            return ""
         if item.entry.encoding is None:
             raise ValueError(f"Unknown source encoding: {item.entry.relative_path}")
         try:
@@ -521,11 +611,158 @@ class TypingWorker(QObject):
                     )
 
                 self.engine.checkpoint = save_checkpoint
+                self._active_destination = destination
+                resume_prefix = normalized_source[:resume_from]
+                self._active_expected_prefix = resume_prefix
+                self._active_line = resume_prefix.count("\n") + 1
+                self._active_col = resume_from - resume_prefix.rfind("\n")
+                self._active_top_line = None
+                self._active_label = item.entry.relative_path.name
+                if self.settings.inspection_enabled:
+                    self._next_inspection_chars = resume_from + random.randint(
+                        self.settings.inspection_min_chars,
+                        self.settings.inspection_max_chars,
+                    )
+                else:
+                    self._next_inspection_chars = None
+
+                def on_safe_boundary(
+                    typed_count: int,
+                    normalized_prefix: str,
+                    cur_line: int,
+                    cur_col: int,
+                ) -> None:
+                    nonlocal active_checkpoint_chars
+                    self._active_expected_prefix = normalized_prefix
+                    self._active_line = cur_line
+                    self._active_col = cur_col
+                    if (
+                        not self.settings.inspection_enabled
+                        or self._next_inspection_chars is None
+                        or typed_count < self._next_inspection_chars
+                    ):
+                        return
+                    related = select_related_files(
+                        item,
+                        source_text,
+                        self.queue,
+                        max_files=self.settings.inspection_file_count,
+                        related_only=self.settings.inspection_related_only,
+                    )
+                    self._next_inspection_chars = typed_count + random.randint(
+                        self.settings.inspection_min_chars,
+                        self.settings.inspection_max_chars,
+                    )
+                    if not related:
+                        return
+                    if not self._is_hardware_ready():
+                        self._on_hardware_disconnected()
+                    self._set_automation_state(
+                        AutomationState.INSPECTION_PREPARATION,
+                        f"Preparing inspection from {item.entry.relative_path.name}",
+                    )
+                    state_snapshot = self.vscode.get_editor_state(
+                        cancelled=self._cancelled.is_set
+                    )
+                    top_line = getattr(state_snapshot, "top_line", None)
+                    self._active_top_line = top_line
+                    ctx = SavedTypingContext(
+                        relative_path=record.relative_path,
+                        destination=destination,
+                        typed_chars=typed_count,
+                        line=cur_line,
+                        column=cur_col,
+                        scroll_top_line=top_line,
+                        expected_normalized_prefix=normalized_prefix,
+                        expected_disk_prefix=self._checkpoint_text(
+                            normalized_prefix, line_ending
+                        ),
+                        line_ending=line_ending,
+                    )
+                    self.vscode.save_and_verify(
+                        destination,
+                        ctx.expected_disk_prefix,
+                        cancelled=self._cancelled.is_set,
+                    )
+                    self.session_store.update_file(
+                        self.session_id,
+                        record.relative_path,
+                        FileStatus.IN_PROGRESS,
+                        typed_chars=typed_count,
+                    )
+                    active_checkpoint_chars = typed_count
+                    get_hwnd = getattr(self.keyboard, "_target_hwnd", None)
+                    for target_file in related:
+                        if self._cancelled.is_set():
+                            raise TypingError("Typing stopped by the user.")
+                        if not self._is_hardware_ready():
+                            self._on_hardware_disconnected()
+                            break
+                        self._set_automation_state(
+                            AutomationState.INSPECTING_FILE,
+                            f"Inspecting: {target_file.name}",
+                        )
+                        move_mouse_to_explorer(get_hwnd, self._cancelled.is_set)
+                        self.vscode.open_and_restore_editor(
+                            target_file,
+                            line=0,
+                            character=0,
+                            top_line=0,
+                            cancelled=self._cancelled.is_set,
+                        )
+                        inspect_deadline = time.monotonic() + self.settings.inspection_duration_sec
+                        while time.monotonic() < inspect_deadline:
+                            if self._cancelled.is_set():
+                                raise TypingError("Typing stopped by the user.")
+                            if not self._is_hardware_ready():
+                                self._on_hardware_disconnected()
+                                break
+                            time.sleep(0.05)
+                    self._set_automation_state(
+                        AutomationState.RETURNING_TO_ORIGINAL,
+                        f"Returning to: {item.entry.relative_path.name}",
+                    )
+                    self.vscode.open_and_restore_editor(
+                        ctx.destination,
+                        line=ctx.line - 1,
+                        character=ctx.column - 1,
+                        top_line=ctx.scroll_top_line,
+                        cancelled=self._cancelled.is_set,
+                    )
+                    self._set_automation_state(
+                        AutomationState.DOCUMENT_VALIDATION,
+                        f"Validating: {item.entry.relative_path.name}",
+                    )
+                    self.vscode.verify_editor_document(
+                        ctx.destination,
+                        ctx.expected_normalized_prefix,
+                        cancelled=self._cancelled.is_set,
+                    )
+                    self._set_automation_state(
+                        AutomationState.TYPING,
+                        f"Typing: {item.entry.relative_path.name}",
+                    )
+
+                self.engine.on_safe_boundary = on_safe_boundary
+                self._set_automation_state(
+                    AutomationState.KEYBOARD_CHECK,
+                    f"Checking keyboard for {item.entry.relative_path.name}",
+                )
+                if not self._is_hardware_ready():
+                    self._on_hardware_disconnected()
+                self._set_automation_state(
+                    AutomationState.TYPING,
+                    f"Typing: {item.entry.relative_path.name}",
+                )
                 result: TypingResult = self.engine.type_text(
                     source_text,
                     destination,
                     replace_existing=not bool(resume_from),
                     resume_from=resume_from,
+                )
+                self._set_automation_state(
+                    AutomationState.COMPLETING_FILE,
+                    f"Completing: {item.entry.relative_path.name}",
                 )
                 self._report_stage(
                     "typing_loop_completed",
@@ -547,6 +784,11 @@ class TypingWorker(QObject):
                 item.status = FileStatus.COMPLETED
                 active_item = None
                 active_checkpoint_chars = 0
+                self._active_destination = None
+                self._active_expected_prefix = None
+                self._active_line = None
+                self._active_col = None
+                self._active_top_line = None
             unfinished = any(
                 item.status not in {FileStatus.COMPLETED, FileStatus.SKIPPED}
                 for item in self.queue

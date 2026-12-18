@@ -33,6 +33,14 @@ class Settings:
     use_ollama: bool = False
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_model: str = ""
+    keyboard_association_enabled: bool = False
+    enrolled_keyboards: list[dict[str, object]] = field(default_factory=list)
+    inspection_enabled: bool = False
+    inspection_min_chars: int = 120
+    inspection_max_chars: int = 280
+    inspection_file_count: int = 1
+    inspection_duration_sec: float = 2.0
+    inspection_related_only: bool = True
 
     @classmethod
     def load(cls, path: Path = SETTINGS_PATH) -> "Settings":
@@ -54,6 +62,16 @@ class Settings:
                 continue
             value = raw[item.name]
             expected = type(getattr(defaults, item.name))
+            if item.name == "enrolled_keyboards":
+                if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
+                    continue
+                values[item.name] = value
+                continue
+            if expected is float:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    continue
+                values[item.name] = float(value)
+                continue
             if (expected is int and isinstance(value, bool)) or not isinstance(value, expected):
                 continue
             if expected is list and not all(isinstance(v, str) for v in value):
@@ -61,6 +79,12 @@ class Settings:
             values[item.name] = value
         settings = cls(**values)  # type: ignore[arg-type]
         settings.estimate_wpm = max(MIN_WPM, min(MAX_WPM, int(settings.estimate_wpm)))
+        settings.inspection_min_chars = max(20, int(settings.inspection_min_chars))
+        settings.inspection_max_chars = max(
+            settings.inspection_min_chars, int(settings.inspection_max_chars)
+        )
+        settings.inspection_file_count = max(1, min(2, int(settings.inspection_file_count)))
+        settings.inspection_duration_sec = max(0.2, min(30.0, float(settings.inspection_duration_sec)))
         if settings.typing_mode not in {"Realistic", "Balanced", "Instant"}:
             settings.typing_mode = "Balanced"
         return settings

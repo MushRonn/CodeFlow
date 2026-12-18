@@ -8,6 +8,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -15,11 +16,13 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
+from core.keyboard_monitor import KeyboardDevice, enumerate_physical_keyboards
 from core.scanner import normalize_dir_names, normalize_extensions
 from ai.ollama import DEFAULT_OLLAMA_URL, OllamaClient, _local_base_url
 from core.settings import MAX_WPM, MIN_WPM, Settings
@@ -56,6 +59,37 @@ class SettingsTab(QWidget):
         self.ollama_status = QLabel("Ollama is optional and is not contacted automatically.")
         self.ollama_status.setObjectName("muted")
 
+        self.keyboard_assoc_check = QCheckBox(
+            "Require an enrolled physical keyboard to be connected while typing"
+        )
+        self.detected_keyboard_combo = QComboBox()
+        self.refresh_keyboards_btn = QPushButton("Refresh")
+        self.enroll_keyboard_btn = QPushButton("Enroll")
+        self.clear_keyboards_btn = QPushButton("Clear")
+        self.enrolled_keyboards_label = self._hint("No physical keyboards enrolled.")
+        self._detected_devices: list[KeyboardDevice] = []
+        self._enrolled_devices: list[KeyboardDevice] = []
+
+        self.inspection_enabled_check = QCheckBox(
+            "Inspect related project files during typing"
+        )
+        self.inspection_min_spin = QSpinBox()
+        self.inspection_min_spin.setRange(20, 5000)
+        self.inspection_min_spin.setSuffix(" chars")
+        self.inspection_max_spin = QSpinBox()
+        self.inspection_max_spin.setRange(20, 10000)
+        self.inspection_max_spin.setSuffix(" chars")
+        self.inspection_count_spin = QSpinBox()
+        self.inspection_count_spin.setRange(1, 2)
+        self.inspection_count_spin.setSuffix(" file(s)")
+        self.inspection_duration_spin = QDoubleSpinBox()
+        self.inspection_duration_spin.setRange(0.2, 30.0)
+        self.inspection_duration_spin.setSingleStep(0.5)
+        self.inspection_duration_spin.setSuffix(" s")
+        self.inspection_related_check = QCheckBox(
+            "Restrict inspection to related project files"
+        )
+
         form = QFormLayout()
         form.addRow("Supported extensions:", self.extensions_edit)
         form.addRow("", self._hint("Comma separated. Add your own, for example: .vue, .svelte"))
@@ -85,6 +119,35 @@ class SettingsTab(QWidget):
         form.addRow("Ollama model:", ollama_row)
         form.addRow("", self.ollama_status)
 
+        form.addRow("Physical keyboard:", self.keyboard_assoc_check)
+        kb_row = QHBoxLayout()
+        kb_row.addWidget(self.detected_keyboard_combo, 1)
+        kb_row.addWidget(self.refresh_keyboards_btn)
+        kb_row.addWidget(self.enroll_keyboard_btn)
+        kb_row.addWidget(self.clear_keyboards_btn)
+        form.addRow("Detected devices:", kb_row)
+        form.addRow("", self.enrolled_keyboards_label)
+        form.addRow(
+            "",
+            self._hint(
+                "Enroll your keyboard in each connection mode (USB, 2.4 GHz, Bluetooth). "
+                "Note: 2.4 GHz USB receivers may remain present in Windows even when the keyboard is powered off."
+            ),
+        )
+
+        form.addRow("File inspection:", self.inspection_enabled_check)
+        insp_range = QHBoxLayout()
+        insp_range.addWidget(QLabel("Min:"))
+        insp_range.addWidget(self.inspection_min_spin)
+        insp_range.addWidget(QLabel("Max:"))
+        insp_range.addWidget(self.inspection_max_spin)
+        insp_range.addWidget(QLabel("Files:"))
+        insp_range.addWidget(self.inspection_count_spin)
+        insp_range.addWidget(QLabel("Duration:"))
+        insp_range.addWidget(self.inspection_duration_spin)
+        form.addRow("Inspection cycle:", insp_range)
+        form.addRow("", self.inspection_related_check)
+
         save = QPushButton("Save Settings")
         save.setObjectName("primary")
         reset = QPushButton("Restore Defaults")
@@ -93,14 +156,26 @@ class SettingsTab(QWidget):
         buttons.addWidget(reset)
         buttons.addWidget(save)
 
+        container = QWidget()
+        container_layout = QVBoxLayout(container)
+        container_layout.addLayout(form)
+        container_layout.addLayout(buttons)
+        container_layout.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(container)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+
         layout = QVBoxLayout(self)
-        layout.addLayout(form)
-        layout.addLayout(buttons)
-        layout.addStretch(1)
+        layout.addWidget(scroll)
 
         save.clicked.connect(self._save)
         reset.clicked.connect(self._reset)
         self.ollama_refresh.clicked.connect(self._refresh_ollama_models)
+        self.refresh_keyboards_btn.clicked.connect(self.refresh_keyboards)
+        self.enroll_keyboard_btn.clicked.connect(self._enroll_selected_keyboard)
+        self.clear_keyboards_btn.clicked.connect(self._clear_enrolled_keyboards)
         self.load(settings)
 
     @staticmethod
@@ -121,6 +196,19 @@ class SettingsTab(QWidget):
         self.ollama_enabled.setChecked(settings.use_ollama)
         self.ollama_url_edit.setText(settings.ollama_url)
         self.ollama_model_combo.setCurrentText(settings.ollama_model)
+        self.keyboard_assoc_check.setChecked(settings.keyboard_association_enabled)
+        self._enrolled_devices = [
+            KeyboardDevice.from_dict(item)
+            for item in settings.enrolled_keyboards
+            if isinstance(item, dict)
+        ]
+        self._update_enrolled_label()
+        self.inspection_enabled_check.setChecked(settings.inspection_enabled)
+        self.inspection_min_spin.setValue(settings.inspection_min_chars)
+        self.inspection_max_spin.setValue(settings.inspection_max_chars)
+        self.inspection_count_spin.setValue(settings.inspection_file_count)
+        self.inspection_duration_spin.setValue(settings.inspection_duration_sec)
+        self.inspection_related_check.setChecked(settings.inspection_related_only)
 
     def _save(self) -> None:
         extensions = sorted(normalize_extensions(_split(self.extensions_edit.toPlainText())))
@@ -146,6 +234,16 @@ class SettingsTab(QWidget):
             use_ollama=self.ollama_enabled.isChecked(),
             ollama_url=ollama_url,
             ollama_model=self.ollama_model_combo.currentText().strip(),
+            keyboard_association_enabled=self.keyboard_assoc_check.isChecked(),
+            enrolled_keyboards=[d.to_dict() for d in self._enrolled_devices],
+            inspection_enabled=self.inspection_enabled_check.isChecked(),
+            inspection_min_chars=self.inspection_min_spin.value(),
+            inspection_max_chars=max(
+                self.inspection_min_spin.value(), self.inspection_max_spin.value()
+            ),
+            inspection_file_count=self.inspection_count_spin.value(),
+            inspection_duration_sec=self.inspection_duration_spin.value(),
+            inspection_related_only=self.inspection_related_check.isChecked(),
         )
         self._settings = updated
         self.ollama_url_edit.setText(ollama_url)
@@ -164,7 +262,48 @@ class SettingsTab(QWidget):
             use_ollama=defaults.use_ollama,
             ollama_url=defaults.ollama_url,
             ollama_model=defaults.ollama_model,
+            keyboard_association_enabled=defaults.keyboard_association_enabled,
+            enrolled_keyboards=defaults.enrolled_keyboards,
+            inspection_enabled=defaults.inspection_enabled,
+            inspection_min_chars=defaults.inspection_min_chars,
+            inspection_max_chars=defaults.inspection_max_chars,
+            inspection_file_count=defaults.inspection_file_count,
+            inspection_duration_sec=defaults.inspection_duration_sec,
+            inspection_related_only=defaults.inspection_related_only,
         ))
+
+    def refresh_keyboards(self) -> None:
+        try:
+            devices = enumerate_physical_keyboards()
+        except OSError as exc:
+            self.enrolled_keyboards_label.setText(f"Device detection error: {exc}")
+            return
+        self._detected_devices = devices
+        self.detected_keyboard_combo.clear()
+        for dev in devices:
+            self.detected_keyboard_combo.addItem(f"{dev.name} [{dev.mode}] — {dev.instance_id}")
+        if not devices:
+            self.detected_keyboard_combo.addItem("No physical keyboards detected")
+
+    def _enroll_selected_keyboard(self) -> None:
+        idx = self.detected_keyboard_combo.currentIndex()
+        if idx < 0 or idx >= len(self._detected_devices):
+            return
+        chosen = self._detected_devices[idx]
+        if all(d.instance_id.casefold() != chosen.instance_id.casefold() for d in self._enrolled_devices):
+            self._enrolled_devices.append(chosen)
+        self._update_enrolled_label()
+
+    def _clear_enrolled_keyboards(self) -> None:
+        self._enrolled_devices.clear()
+        self._update_enrolled_label()
+
+    def _update_enrolled_label(self) -> None:
+        if not self._enrolled_devices:
+            self.enrolled_keyboards_label.setText("Enrolled: none")
+            return
+        parts = [f"{d.name} ({d.mode})" for d in self._enrolled_devices]
+        self.enrolled_keyboards_label.setText("Enrolled: " + ", ".join(parts))
 
     def _refresh_ollama_models(self) -> None:
         try:

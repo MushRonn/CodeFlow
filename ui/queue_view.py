@@ -73,12 +73,17 @@ class QueueTab(QWidget):
             actions.addWidget(button)
         self.current_file = QLabel("Idle")
         self.current_file.setObjectName("muted")
+        self.keyboard_status_label = QLabel("Keyboard: Association off")
+        self.keyboard_status_label.setObjectName("muted")
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.current_file, 1)
+        status_row.addWidget(self.keyboard_status_label)
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
         self.progress.setValue(0)
         layout = QVBoxLayout(self)
         layout.addLayout(actions)
-        layout.addWidget(self.current_file)
+        layout.addLayout(status_row)
         layout.addWidget(self.progress)
         layout.addWidget(self.table)
         self.start_button.clicked.connect(self.start_requested)
@@ -157,6 +162,12 @@ class QueueTab(QWidget):
 
     def set_idle(self, message: str = "Idle") -> None:
         self.current_file.setText(message)
+
+    def set_activity(self, message: str) -> None:
+        self.current_file.setText(message)
+
+    def set_keyboard_status(self, message: str) -> None:
+        self.keyboard_status_label.setText(message)
 
     def set_analysis_busy(self, busy: bool) -> None:
         self._analysis_busy = busy

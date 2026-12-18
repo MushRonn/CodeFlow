@@ -110,12 +110,16 @@ function activate(context) {
         }
         const activePath = editor.document.uri.fsPath;
         const text = editor.document.getText();
+        const topLine = editor.visibleRanges && editor.visibleRanges.length > 0
+            ? editor.visibleRanges[0].start.line
+            : 0;
         send({
             id: requestId,
             token,
             path: activePath,
             text,
-            cursorOffset: editor.document.offsetAt(editor.selection.active)
+            cursorOffset: editor.document.offsetAt(editor.selection.active),
+            topLine
         });
         if (activePath !== lastLoggedPath || stateRequestCount === 1 || stateRequestCount % 100 === 0) {
             lastLoggedPath = activePath;
@@ -126,7 +130,7 @@ function activate(context) {
         }
     };
 
-    const openFile = (requestId, targetPath) => {
+    const openFile = (requestId, targetPath, line, character, topLine) => {
         if (typeof targetPath !== "string" || !targetPath) {
             send({
                 id: requestId,
@@ -144,7 +148,16 @@ function activate(context) {
                 preserveFocus: false
             })
         ).then(
-            () => {
+            (editor) => {
+                if (editor && Number.isInteger(line) && Number.isInteger(character) && line >= 0 && character >= 0) {
+                    const pos = new vscode.Position(line, character);
+                    editor.selection = new vscode.Selection(pos, pos);
+                    const revealLine = Number.isInteger(topLine) && topLine >= 0 ? topLine : line;
+                    editor.revealRange(
+                        new vscode.Range(revealLine, 0, revealLine, 0),
+                        vscode.TextEditorRevealType.AtTop
+                    );
+                }
                 send({ id: requestId, token, ok: true });
             },
             (error) => {
@@ -196,7 +209,7 @@ function activate(context) {
         }
         try {
             if (message.method === "open") {
-                openFile(message.id, message.path);
+                openFile(message.id, message.path, message.line, message.character, message.topLine);
             } else {
                 state(message.id);
             }
